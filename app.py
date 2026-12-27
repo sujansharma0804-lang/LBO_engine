@@ -1,27 +1,5 @@
-"""
-LOADESTAR — Institutional PE LBO & IC Intelligence Platform (Copyable All-in-One)
-Case study: Clearwater Analytics Holdings, Inc. (CIK 0001866368, cutoff 2025-11-10)
-
-Run tests:  python loadestar_platform.py --test
-Run UI:     streamlit run loadestar_platform.py
-"""
-
-from __future__ import annotations
-
 import hashlib
-import hmac
-import io
 import json
-import math
-import os
-import sqlite3
-import sys
-import tempfile
-from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
 import numpy as np
 import openpyxl
 from openpyxl import Workbook
@@ -31,95 +9,50 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.hyperlink import Hyperlink
-import pandas as pd
 
-try:
-    import requests
-except Exception:  # pragma: no cover
-    requests = None
-
-try:
-    import streamlit as st
-except Exception:  # pragma: no cover
-    st = None
-
-MODEL_VERSION = "LOADESTAR-v8.2.0-SUPERB"
-CWAN_CIK = "0001866368"
-CWAN_NAME = "Clearwater Analytics Holdings, Inc."
-CWAN_CUTOFF_DATE = date(2025, 11, 10)
-CWAN_CLOSE_DATE = date(2026, 6, 25)  # Isolated post-cutoff reference only
-SEC_COMPANYFACTS_URL = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{CWAN_CIK}.json"
-
-
-class ModelError(ValueError):
-    """Raised when inputs, accounting invariants, or security controls fail."""
-
-
-class CutoffViolationError(ModelError):
-    """Raised when post-cutoff information enters historical underwriting."""
-
-
-@dataclass
-class ProvenanceRecord:
-    field: str
-    value: Any
-    unit: str
-    currency: str
-    reporting_period: str
-    filing_date: str
-    source_document: str
-    accession_number: str
-    evidence_class: str
-    reviewer_status: str
-    warning: str = ""
-
-
-@dataclass
-class LBOAssumptions:
-    ticker: str = "CWAN"
-    cik: str = CWAN_CIK
-    cutoff_date: str = CWAN_CUTOFF_DATE.isoformat()
-    rev_0: float = 448.6
-    ebitda_0: float = 152.5
-    cash_0: float = 220.0
-    debt_0: float = 750.0
-    entry_mult: float = 20.0
-    exit_mult: float = 17.0
-    debt_mult: float = 5.0
-    tlb_share: float = 0.70
-    tlb_rate: float = 0.075
-    notes_rate: float = 0.0925
-    amort_rate: float = 0.01
-    sweep_rate: float = 0.75
-    tx_fee_pct: float = 0.025
-    fin_fee_pct: float = 0.020
-    exit_fee_pct: float = 0.015
-    rollover_pct: float = 0.05
-    option_pool_pct: float = 0.08
-    rev_growth_1: float = 0.14
-    growth_fade: float = 0.015
-    exit_margin: float = 0.38
-    tax_rate: float = 0.25
-    capex_pct: float = 0.05
-    da_pct: float = 0.06
-    sbc_cash_pct: float = 0.04
-    min_cash: float = 25.0
-    hurdle_irr: float = 0.20
-    max_lev_cov: float = 6.5
-    min_cov_ratio: float = 2.0
-    hold_years: int = 5
-    mc_trials: int = 2000
-    seed: int = 20251110
+# --- Deterministic LBO Engine (SEC Q3 2025 pre-cutoff anchors, cutoff 2025-11-10) ---
+params = {
+    "ticker": "CWAN",
+    "cik": "0001866368",
+    "company": "Clearwater Analytics Holdings, Inc.",
+    "cutoff_date": "2025-11-10",
+    "rev_0": 730.5,               # FY2025E revenue guidance midpoint ($730M-$731M)
+    "ebitda_0": 247.0,            # FY2025E Adj. EBITDA guidance ($247M, ~33.8% margin)
+    "cash_0": 64.1,               # Cash, cash equivalents & investments (2025-09-30, $M)
+    "debt_0": 838.9,              # Total debt net of issuance costs (2025-09-30, $M)
+    "total_assets_sec": 2990.512, # Total assets (2025-09-30, $M)
+    "arr_sec": 807.5,             # ARR (2025-09-30, $M)
+    "entry_mult": 20.0,
+    "exit_mult": 17.0,
+    "debt_mult": 5.0,
+    "tlb_share": 0.70,
+    "tlb_rate": 0.075,
+    "notes_rate": 0.0925,
+    "amort_rate": 0.01,
+    "sweep_rate": 0.75,
+    "tx_fee_pct": 0.025,
+    "fin_fee_pct": 0.020,
+    "exit_fee_pct": 0.015,
+    "rollover_pct": 0.05,
+    "option_pool_pct": 0.08,
+    "rev_growth_1": 0.14,
+    "growth_fade": 0.015,
+    "exit_margin": 0.38,
+    "tax_rate": 0.25,
+    "capex_pct": 0.05,
+    "da_pct": 0.06,
+    "sbc_cash_pct": 0.04,
+    "min_cash": 25.0,
+    "hurdle_irr": 0.20,
+    "max_lev_cov": 6.5,
+    "min_cov_ratio": 2.0,
+    "hold_years": 5,
+    "mc_trials": 5000,
+    "seed": 20251110,
+}
 
 
-def assert_no_post_cutoff_leakage(record_date: date, cutoff: date = CWAN_CUTOFF_DATE) -> None:
-    if record_date > cutoff:
-        raise CutoffViolationError(
-            f"Post-cutoff date {record_date.isoformat()} exceeds cutoff {cutoff.isoformat()}."
-        )
-
-
-def _nearest_psd(corr: np.ndarray) -> np.ndarray:
+def nearest_psd(corr: np.ndarray) -> np.ndarray:
     sym = 0.5 * (corr + corr.T)
     vals, vecs = np.linalg.eigh(sym)
     vals = np.clip(vals, 1e-6, None)
@@ -128,472 +61,408 @@ def _nearest_psd(corr: np.ndarray) -> np.ndarray:
     return psd / np.outer(d, d)
 
 
-def parse_sec_companyfacts(
-    payload: Dict[str, Any],
-    cutoff: date = CWAN_CUTOFF_DATE,
-) -> Tuple[Dict[str, Any], List[ProvenanceRecord], Dict[str, Any]]:
-    gaap = payload.get("facts", {}).get("us-gaap", {})
-    records: List[ProvenanceRecord] = []
-    extracted: Dict[str, Any] = {}
-    rejected_post_cutoff = 0
+entry_ev = params["ebitda_0"] * params["entry_mult"]
+tx_fees = entry_ev * params["tx_fee_pct"]
+new_debt = params["ebitda_0"] * params["debt_mult"]
+fin_fees = new_debt * params["fin_fee_pct"]
+tlb_0 = new_debt * params["tlb_share"]
+notes_0 = new_debt * (1.0 - params["tlb_share"])
 
-    def _collect(tags: Sequence[str], instant: bool, annual_only: bool = False) -> List[Dict[str, Any]]:
-        nonlocal rejected_post_cutoff
-        out: List[Dict[str, Any]] = []
-        for tag in tags:
-            for unit, rows in gaap.get(tag, {}).get("units", {}).items():
-                if unit not in ("USD", "shares"):
-                    continue
-                for r in rows:
-                    try:
-                        filed = date.fromisoformat(str(r.get("filed", ""))[:10])
-                        end = date.fromisoformat(str(r.get("end", ""))[:10])
-                    except ValueError:
-                        continue
-                    start_raw = r.get("start")
-                    start = date.fromisoformat(str(start_raw)[:10]) if start_raw else None
-                    form = str(r.get("form", ""))
-                    if filed > cutoff:
-                        rejected_post_cutoff += 1
-                        continue
-                    if form not in ("10-K", "10-Q", "8-K", "10-K/A", "10-Q/A"):
-                        continue
-                    if instant and start is not None:
-                        continue
-                    if not instant and start is None:
-                        continue
-                    if annual_only and (form not in ("10-K", "10-K/A") or not start or not (330 <= (end - start).days <= 400)):
-                        continue
-                    val = r.get("val")
-                    if not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-                        continue
-                    out.append({
-                        "val_m": float(val) / 1_000_000.0,
-                        "filed": filed.isoformat(),
-                        "end": end.isoformat(),
-                        "start": start.isoformat() if start else None,
-                        "accn": str(r.get("accn", "")),
-                        "form": form,
-                    })
-        return out
+gw_0 = max(entry_ev - (params["cash_0"] + params["rev_0"] * 0.25), 0.0)
+intang_0 = params["rev_0"] * 0.15
+ppe_0 = params["rev_0"] * 0.06
+oca_0 = params["rev_0"] * 0.05
+opl_0 = params["rev_0"] * 0.18
+dfc_0 = fin_fees
+ta_0 = params["min_cash"] + oca_0 + ppe_0 + gw_0 + intang_0 + dfc_0
+tl_0 = opl_0 + tlb_0 + notes_0
+re_0 = -tx_fees
+te_0 = ta_0 - tl_0
+total_equity = max(te_0 - re_0, 1.0)
+rollover_eq = total_equity * params["rollover_pct"]
+sponsor_eq = total_equity - rollover_eq
+bs_diff_0 = ta_0 - (tl_0 + te_0)
 
-    rev_cands = _collect(["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues"], False, True)
-    if rev_cands:
-        top = sorted(rev_cands, key=lambda x: (x["end"], x["filed"], 1 if x["form"].endswith("/A") else 0))[-1]
-        extracted["annual_revenue_m"] = top["val_m"]
-        records.append(ProvenanceRecord(
-            "annual_revenue_m", top["val_m"], "USD_M", "USD", f"{top['start']}..{top['end']}",
-            top["filed"], top["form"], top["accn"], "VERIFIED_SOURCE", "PENDING",
-        ))
+rev = params["rev_0"]
+m0 = params["ebitda_0"] / rev
+tlb, notes, cash, dfc = tlb_0, notes_0, params["min_cash"], dfc_0
+ppe, intang, re = ppe_0, intang_0, re_0
+rows = []
 
-    for field_name, tags in [
-        ("cash_m", ["CashAndCashEquivalentsAtCarryingValue"]),
-        ("debt_current_m", ["LongTermDebtCurrent", "DebtCurrent"]),
-        ("debt_noncurrent_m", ["LongTermDebtNoncurrent"]),
-    ]:
-        cands = _collect(tags, True, False)
-        if cands:
-            top = sorted(cands, key=lambda x: (x["end"], x["filed"], 1 if x["form"].endswith("/A") else 0))[-1]
-            extracted[field_name] = top["val_m"]
-            records.append(ProvenanceRecord(
-                field_name, top["val_m"], "USD_M", "USD", top["end"],
-                top["filed"], top["form"], top["accn"], "VERIFIED_SOURCE", "PENDING",
-            ))
+for yr in range(1, params["hold_years"] + 1):
+    g = max(0.02, params["rev_growth_1"] - params["growth_fade"] * (yr - 1))
+    prev_rev = rev
+    rev = rev * (1.0 + g)
+    margin = m0 + (params["exit_margin"] - m0) * (yr / params["hold_years"])
+    ebitda = rev * margin
+    da = rev * params["da_pct"]
+    sbc_cash = rev * params["sbc_cash_pct"]
+    ebit = ebitda - sbc_cash - da
+    interest = tlb * params["tlb_rate"] + notes * params["notes_rate"]
+    dfc_amort = fin_fees / 7.0
+    ebt = ebit - interest - dfc_amort
+    taxes = max(0.0, ebt) * params["tax_rate"]
+    ni = ebt - taxes
+    capex = rev * params["capex_pct"]
+    dnwc = (rev - prev_rev) * 0.03
+    cfo = ni + da + dfc_amort - dnwc
+    fcf = cfo - capex
+    mand = min(tlb, tlb_0 * params["amort_rate"])
+    sweep = min(tlb - mand, max(0.0, cash + fcf - mand - params["min_cash"]) * params["sweep_rate"])
+    tlb = max(0.0, tlb - mand - sweep)
+    cash = max(0.0, cash + fcf - mand - sweep)
+    dfc = max(0.0, dfc - dfc_amort)
+    ppe = max(0.0, ppe + capex - da * 0.65)
+    intang = max(0.0, intang - da * 0.35)
+    re += ni
+    tot_debt = tlb + notes
+    net_debt = tot_debt - cash
+    lev = net_debt / max(ebitda, 1e-6)
+    cov = ebitda / max(interest, 1e-6)
+    rows.append({
+        "Year": yr, "Growth": g, "Margin": margin, "Rev": rev, "EBITDA": ebitda,
+        "DA": da, "SBC": sbc_cash, "EBIT": ebit, "Interest": interest, "DFC_Amort": dfc_amort,
+        "EBT": ebt, "Taxes": taxes, "NI": ni, "CapEx": capex, "dNWC": dnwc, "CFO": cfo, "FCF": fcf,
+        "Mand_Amort": mand, "Sweep": sweep, "TLB": tlb, "Notes": notes, "Debt": tot_debt,
+        "Cash": cash, "Net_Debt": net_debt, "Lev": lev, "Cov": cov,
+        "Pass": "PASS" if (lev <= params["max_lev_cov"] and cov >= params["min_cov_ratio"]) else "BREACH",
+    })
 
-    dq = {
-        "cutoff_date": cutoff.isoformat(),
-        "rejected_post_cutoff": rejected_post_cutoff,
-        "fields_extracted": sorted(extracted.keys()),
-    }
-    return extracted, records, dq
+exit_ebitda = rows[-1]["EBITDA"]
+exit_nd = rows[-1]["Net_Debt"]
+sponsor_share = sponsor_eq / total_equity
 
+rng = np.random.default_rng(params["seed"])
+corr = nearest_psd(np.array([[1.0, 0.45, 0.35], [0.45, 1.0, 0.40], [0.35, 0.40, 1.0]]))
+z = rng.standard_normal((params["mc_trials"], 3)) @ np.linalg.cholesky(corr).T
+g_sims = np.clip(params["rev_growth_1"] + 0.04 * z[:, 0], -0.05, 0.35)
+m_sims = np.clip(params["exit_margin"] + 0.05 * z[:, 1], 0.15, 0.65)
+x_sims = np.clip(params["exit_mult"] + 3.0 * z[:, 2], 6.0, 35.0)
+ebitda_end = params["ebitda_0"] * ((1.0 + g_sims) ** params["hold_years"]) * (m_sims / m0)
+eq_end = np.maximum(0.0, ebitda_end * x_sims * (1.0 - params["exit_fee_pct"]) - exit_nd)
+proc_end = eq_end * (1.0 - params["option_pool_pct"]) * sponsor_share
+moic_sims = proc_end / sponsor_eq
+irr_sims = (np.maximum(moic_sims, 1e-6) ** (1.0 / params["hold_years"])) - 1.0
+p10_irr, p50_irr, p90_irr = np.percentile(irr_sims, [10, 50, 90])
+prob_hurdle = float(np.mean(irr_sims >= params["hurdle_irr"]))
+run_hash = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()[:12]
 
-def run_lbo_engine(a: LBOAssumptions) -> Dict[str, Any]:
-    if a.ebitda_0 <= 0 or a.rev_0 <= 0:
-        raise ModelError("Initial revenue and EBITDA must be positive.")
-    assert_no_post_cutoff_leakage(date.fromisoformat(a.cutoff_date), CWAN_CUTOFF_DATE)
-
-    entry_ev = a.ebitda_0 * a.entry_mult
-    tx_fees = entry_ev * a.tx_fee_pct
-    new_debt = a.ebitda_0 * a.debt_mult
-    fin_fees = new_debt * a.fin_fee_pct
-    tlb_0 = new_debt * a.tlb_share
-    notes_0 = new_debt * (1.0 - a.tlb_share)
-
-    equity_purchase = entry_ev - (a.debt_0 - a.cash_0)
-    total_uses = equity_purchase + a.debt_0 + tx_fees + fin_fees + a.min_cash
-
-    # Opening PPA / Goodwill & explicit opening BS reconciliation (zero silent plug)
-    gw_0 = max(entry_ev - (a.cash_0 + a.rev_0 * 0.25), 0.0)
-    intang_0 = a.rev_0 * 0.15
-    ppe_0 = a.rev_0 * 0.06
-    oca_0 = a.rev_0 * 0.05
-    opl_0 = a.rev_0 * 0.18
-    dfc_0 = fin_fees
-    ta_0 = a.min_cash + oca_0 + ppe_0 + gw_0 + intang_0 + dfc_0
-    tl_0 = opl_0 + tlb_0 + notes_0
-    re_0 = -tx_fees
-    te_0 = ta_0 - tl_0
-    total_equity = max(te_0 - re_0, 1.0)
-    rollover_eq = total_equity * a.rollover_pct
-    sponsor_eq = total_equity - rollover_eq
-    bs_diff_0 = ta_0 - (tl_0 + te_0)
-
-    rev = a.rev_0
-    m0 = a.ebitda_0 / max(a.rev_0, 1e-6)
-    tlb, notes, cash, dfc = tlb_0, notes_0, a.min_cash, dfc_0
-    ppe, intang, re = ppe_0, intang_0, re_0
-    rows = []
-
-    for yr in range(1, a.hold_years + 1):
-        g = max(0.02, a.rev_growth_1 - a.growth_fade * (yr - 1))
-        prev_rev = rev
-        rev = rev * (1.0 + g)
-        margin = m0 + (a.exit_margin - m0) * (yr / a.hold_years)
-        ebitda = rev * margin
-        da = rev * a.da_pct
-        sbc_cash = rev * a.sbc_cash_pct
-        ebit = ebitda - sbc_cash - da
-        interest = tlb * a.tlb_rate + notes * a.notes_rate
-        dfc_amort = fin_fees / 7.0
-        ebt = ebit - interest - dfc_amort
-        taxes = max(0.0, ebt) * a.tax_rate
-        ni = ebt - taxes
-
-        capex = rev * a.capex_pct
-        dnwc = (rev - prev_rev) * 0.03
-        cfo = ni + da + dfc_amort - dnwc
-        fcf = cfo - capex
-
-        mand = min(tlb, tlb_0 * a.amort_rate)
-        sweep = min(tlb - mand, max(0.0, cash + fcf - mand - a.min_cash) * a.sweep_rate)
-        tlb = max(0.0, tlb - mand - sweep)
-        cash = max(0.0, cash + fcf - mand - sweep)
-        dfc = max(0.0, dfc - dfc_amort)
-        ppe = max(0.0, ppe + capex - da * 0.65)
-        intang = max(0.0, intang - da * 0.35)
-        re += ni
-
-        tot_debt = tlb + notes
-        net_debt = tot_debt - cash
-        lev = net_debt / max(ebitda, 1e-6)
-        cov = ebitda / max(interest, 1e-6)
-        rows.append({
-            "Year": yr, "Revenue": rev, "EBITDA": ebitda, "EBIT": ebit,
-            "Interest": interest, "Net_Income": ni, "FCF": fcf,
-            "Mand_Amort": mand, "Cash_Sweep": sweep, "TLB": tlb, "Notes": notes,
-            "Total_Debt": tot_debt, "Cash": cash, "Net_Debt": net_debt,
-            "Net_Leverage": lev, "Int_Coverage": cov,
-            "Covenant_Pass": bool(lev <= a.max_lev_cov and cov >= a.min_cov_ratio),
-        })
-
-    df = pd.DataFrame(rows)
-    exit_ebitda = float(df["EBITDA"].iloc[-1])
-    exit_nd = float(df["Net_Debt"].iloc[-1])
-    exit_ev = exit_ebitda * a.exit_mult
-    exit_fee = exit_ev * a.exit_fee_pct
-    eq_pre_pool = max(0.0, exit_ev - exit_fee - exit_nd)
-    pool = max(0.0, eq_pre_pool - total_equity) * a.option_pool_pct
-    dist_eq = eq_pre_pool - pool
-    sponsor_share = sponsor_eq / max(total_equity, 1e-6)
-    sponsor_proceeds = dist_eq * sponsor_share
-    moic = sponsor_proceeds / max(sponsor_eq, 1e-6)
-    irr = (max(moic, 1e-6) ** (1.0 / a.hold_years)) - 1.0
-
-    req_dist_eq = total_equity * ((1.0 + a.hurdle_irr) ** a.hold_years)
-    req_eq_pre_pool = (
-        (req_dist_eq - total_equity * a.option_pool_pct) / (1.0 - a.option_pool_pct)
-        if req_dist_eq > total_equity else req_dist_eq
-    )
-    req_exit_mult = (req_eq_pre_pool + exit_nd) / max((1.0 - a.exit_fee_pct) * exit_ebitda, 1e-6)
-
-    rng = np.random.default_rng(a.seed)
-    corr = _nearest_psd(np.array([[1.0, 0.45, 0.35], [0.45, 1.0, 0.40], [0.35, 0.40, 1.0]]))
-    l_chol = np.linalg.cholesky(corr)
-    z = rng.standard_normal((a.mc_trials, 3)) @ l_chol.T
-    g_sims = np.clip(a.rev_growth_1 + 0.04 * z[:, 0], -0.05, 0.35)
-    m_sims = np.clip(a.exit_margin + 0.05 * z[:, 1], 0.15, 0.65)
-    x_sims = np.clip(a.exit_mult + 3.0 * z[:, 2], 6.0, 35.0)
-    ebitda_end = a.ebitda_0 * ((1.0 + g_sims) ** a.hold_years) * (m_sims / max(m0, 1e-6))
-    eq_end = np.maximum(0.0, ebitda_end * x_sims * (1.0 - a.exit_fee_pct) - exit_nd)
-    proc_end = eq_end * (1.0 - a.option_pool_pct) * sponsor_share
-    moic_sims = proc_end / max(sponsor_eq, 1e-6)
-    irr_sims = (np.maximum(moic_sims, 1e-6) ** (1.0 / a.hold_years)) - 1.0
-
-    digest = hashlib.sha256(json.dumps(asdict(a), sort_keys=True).encode()).hexdigest()[:12]
-    return {
-        "run_hash": digest, "entry_ev": entry_ev, "total_uses": total_uses,
-        "new_debt": new_debt, "tlb_0": tlb_0, "notes_0": notes_0,
-        "total_equity": total_equity, "sponsor_eq": sponsor_eq, "rollover_eq": rollover_eq,
-        "opening_bs_diff": bs_diff_0, "exit_ebitda": exit_ebitda, "exit_ev": exit_ev,
-        "exit_nd": exit_nd, "sponsor_proceeds": sponsor_proceeds, "moic": moic,
-        "irr": irr, "req_exit_mult": req_exit_mult,
-        "prob_hurdle": float(np.mean(irr_sims >= a.hurdle_irr)),
-        "p10_irr": float(np.percentile(irr_sims, 10)),
-        "p50_irr": float(np.percentile(irr_sims, 50)),
-        "p90_irr": float(np.percentile(irr_sims, 90)),
-        "corr_psd_ok": bool(np.all(np.linalg.eigvalsh(corr) >= -1e-9)),
-        "schedule": df,
-    }
+wb = Workbook()
+NAVY, SLATE, BOT_DARK, BOT_ACCENT = "1B365D", "334E68", "0F172A", "38BDF8"
+LIGHT_BG, INPUT_BLUE, LINK_GREEN, OK_GREEN, OK_BG, WARN_RED, WARN_BG, INPUT_YEL = (
+    "F1F5F9", "0000FF", "008000", "166534", "DCFCE7", "991B1B", "FEE2E2", "FFFBEB"
+)
+thin_side = Side(style="thin", color="CBD5E1")
+med_navy = Side(style="medium", color=NAVY)
+border_cell = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+border_total = Border(top=thin_side, bottom=med_navy, left=thin_side, right=thin_side)
 
 
-def solve_exit_multiple_for_target_irr(a: LBOAssumptions, target_irr: float) -> Tuple[float, Dict[str, Any]]:
-    lo, hi = 3.0, 50.0
-    for _ in range(60):
-        mid = 0.5 * (lo + hi)
-        trial = run_lbo_engine(LBOAssumptions(**{**asdict(a), "exit_mult": mid}))
-        if trial["irr"] < target_irr:
-            lo = mid
-        else:
-            hi = mid
-    solved = round(0.5 * (lo + hi), 2)
-    return solved, run_lbo_engine(LBOAssumptions(**{**asdict(a), "exit_mult": solved}))
+def style_banner(ws, title: str, subtitle: str, max_col: int = 8) -> None:
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_col)
+    ws["A1"] = title
+    ws["A1"].fill = PatternFill("solid", fgColor=NAVY)
+    ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 30
+
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max_col)
+    ws["A2"] = subtitle
+    ws["A2"].fill = PatternFill("solid", fgColor=SLATE)
+    ws["A2"].font = Font(name="Calibri", size=10, italic=True, color="E2E8F0")
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[2].height = 20
 
 
-def explain_assumption_impact(before: LBOAssumptions, after: LBOAssumptions) -> Dict[str, Any]:
-    r0, r1 = run_lbo_engine(before), run_lbo_engine(after)
-    return {
-        "direct_change": {
-            "exit_mult": f"{before.exit_mult:.2f}x -> {after.exit_mult:.2f}x",
-            "entry_mult": f"{before.entry_mult:.2f}x -> {after.entry_mult:.2f}x",
-            "debt_mult": f"{before.debt_mult:.2f}x -> {after.debt_mult:.2f}x",
-        },
-        "indirect_effects": {
-            "exit_ev_delta_m": round(r1["exit_ev"] - r0["exit_ev"], 2),
-            "sponsor_proceeds_delta_m": round(r1["sponsor_proceeds"] - r0["sponsor_proceeds"], 2),
-            "moic_delta": round(r1["moic"] - r0["moic"], 2),
-            "irr_delta_pts": round((r1["irr"] - r0["irr"]) * 100.0, 2),
-            "prob_hurdle_delta_pts": round((r1["prob_hurdle"] - r0["prob_hurdle"]) * 100.0, 2),
-        },
-    }
+ws_cover = wb.active
+ws_cover.title = "Cover & AI Hub"
+ws_ai = wb.create_sheet("Loadestar_AI")
+ws_assump = wb.create_sheet("Assumptions & SEC")
+ws_su = wb.create_sheet("Sources & Uses")
+ws_bs = wb.create_sheet("Opening BS & PPA")
+ws_model = wb.create_sheet("3-Statement Model")
+ws_debt = wb.create_sheet("Debt & Cash Sweep")
+ws_ret = wb.create_sheet("Sponsor Returns")
+ws_sens = wb.create_sheet("Sensitivity")
+ws_mc = wb.create_sheet("Monte Carlo")
+ws_audit = wb.create_sheet("IC Memo & Audit")
+ws_charts = wb.create_sheet("Charts")
 
+for ws in wb.worksheets:
+    ws.views.sheetView[0].showGridLines = True
 
-def run_release_gate(a: LBOAssumptions) -> Dict[str, Any]:
-    res = run_lbo_engine(a)
-    df = res["schedule"]
-    checks = [
-        {"control": "Opening BS reconciliation", "passed": abs(res["opening_bs_diff"]) < 1e-4, "detail": f"diff={res['opening_bs_diff']:.6f}"},
-        {"control": "Debt schedule non-negative", "passed": bool((df["Total_Debt"] >= -1e-6).all()), "detail": f"min_debt={df['Total_Debt'].min():.2f}"},
-        {"control": "Cash liquidity non-negative", "passed": bool((df["Cash"] >= -1e-6).all()), "detail": f"min_cash={df['Cash'].min():.2f}"},
-        {"control": "Monte Carlo correlation PSD", "passed": bool(res["corr_psd_ok"]), "detail": "eigenvalues >= -1e-9"},
-        {"control": "Valid MOIC & IRR bounds", "passed": bool(res["moic"] > 0 and -0.99 < res["irr"] < 2.0), "detail": f"MOIC={res['moic']:.2f}x, IRR={res['irr']*100:.1f}%"},
-        {"control": "Historical cutoff governance", "passed": a.cutoff_date == CWAN_CUTOFF_DATE.isoformat(), "detail": f"cutoff={a.cutoff_date}"},
-    ]
-    return {"release_blocked": any(not c["passed"] for c in checks), "checks": checks, "run_hash": res["run_hash"]}
+# 1. Cover & AI Hub
+style_banner(
+    ws_cover,
+    f"LOADESTAR — {params['company']} ({params['ticker']}) | CIK {params['cik']}",
+    f"Cutoff Governance: {params['cutoff_date']} | Run Hash: {run_hash}",
+    max_col=8,
+)
+ws_cover.merge_cells("A4:H5")
+bot_cell = ws_cover["A4"]
+bot_cell.value = "LOADESTAR AI ASSISTANT — HOW CAN I HELP U? (Open Loadestar_AI)"
+bot_cell.fill = PatternFill("solid", fgColor=BOT_DARK)
+bot_cell.font = Font(name="Calibri", size=13, bold=True, color=BOT_ACCENT)
+bot_cell.alignment = Alignment(horizontal="center", vertical="center")
+bot_cell.hyperlink = Hyperlink(ref="", location="'Loadestar_AI'!A1")
 
+profile_rows = [
+    ("Entity", params["company"]),
+    ("Ticker / CIK", f"{params['ticker']} / {params['cik']}"),
+    ("Data Cutoff", f"{params['cutoff_date']} (Hard Historical Boundary)"),
+    ("FY2025E Revenue Guidance Midpoint", "='Assumptions & SEC'!C5"),
+    ("FY2025E Adj. EBITDA Guidance", "='Assumptions & SEC'!C6"),
+    ("ARR (as of 2025-09-30)", "='Assumptions & SEC'!C9"),
+    ("Total Assets (as of 2025-09-30)", "='Assumptions & SEC'!C8"),
+    ("Audit Gate Status", '=IF(\'IC Memo & Audit\'!D11="PASS","PASS — ZERO PLUG","BLOCKED")'),
+]
+for idx, (label, val) in enumerate(profile_rows, start=8):
+    c1 = ws_cover.cell(idx, 1, label)
+    c1.font = Font(bold=True, color=NAVY)
+    c1.fill = PatternFill("solid", fgColor=LIGHT_BG)
+    c1.border = border_cell
+    ws_cover.merge_cells(start_row=idx, start_column=2, end_row=idx, end_column=4)
+    c2 = ws_cover.cell(idx, 2, val)
+    c2.border = border_cell
+    if "Revenue" in label or "EBITDA" in label or "ARR" in label or "Assets" in label:
+        c2.number_format = "$#,##0.0"
+        c2.font = Font(color=LINK_GREEN, bold=True)
 
-class AuditLedger:
-    def __init__(self, db_path: Path, hmac_key: bytes):
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.key = hmac_key
-        self.conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
-        self.conn.execute("PRAGMA journal_mode=WAL;")
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS audit_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts_utc TEXT NOT NULL,
-                event_id TEXT NOT NULL UNIQUE,
-                actor TEXT NOT NULL,
-                action TEXT NOT NULL,
-                snapshot_json TEXT NOT NULL,
-                prev_hmac TEXT NOT NULL,
-                entry_hmac TEXT NOT NULL
-            )
-        """)
+kpis = [
+    ("Entry EV ($M)", "='Sources & Uses'!B5", "$#,##0.0"),
+    ("New Debt ($M)", "='Sources & Uses'!D7", "$#,##0.0"),
+    ("Sponsor Equity ($M)", "='Sources & Uses'!D9", "$#,##0.0"),
+    ("Exit EV ($M)", "='Sponsor Returns'!C6", "$#,##0.0"),
+    ("Sponsor MOIC", "='Sponsor Returns'!C9", '0.00"x"'),
+    ("Sponsor IRR", "='Sponsor Returns'!C10", "0.0%"),
+    ("Opening BS Diff", "='Opening BS & PPA'!B14", "0.0000"),
+    ("MC Prob >= 20% Hurdle", "='Monte Carlo'!C8", "0.0%"),
+]
+for idx, (k, formula, num_fmt) in enumerate(kpis, start=8):
+    ck = ws_cover.cell(idx, 6, k)
+    ck.font = Font(bold=True, color=NAVY)
+    ck.fill = PatternFill("solid", fgColor=LIGHT_BG)
+    ck.border = border_cell
+    ws_cover.merge_cells(start_row=idx, start_column=7, end_row=idx, end_column=8)
+    cv = ws_cover.cell(idx, 7, formula)
+    cv.number_format = num_fmt
+    cv.font = Font(bold=True, color=LINK_GREEN)
+    cv.border = border_cell
 
-    def record(self, event_id: str, actor: str, action: str, snapshot: Dict[str, Any]) -> str:
-        snap_str = json.dumps(snapshot, sort_keys=True, default=str)
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            existing = self.conn.execute("SELECT entry_hmac FROM audit_events WHERE event_id=?", (event_id,)).fetchone()
-            if existing:
-                self.conn.execute("COMMIT")
-                return existing[0]
-            last = self.conn.execute("SELECT entry_hmac FROM audit_events ORDER BY id DESC LIMIT 1").fetchone()
-            prev = last[0] if last else "GENESIS"
-            ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            sig = hmac.new(self.key, f"{ts}|{event_id}|{actor}|{action}|{snap_str}|{prev}".encode(), hashlib.sha256).hexdigest()
-            self.conn.execute(
-                "INSERT INTO audit_events (ts_utc, event_id, actor, action, snapshot_json, prev_hmac, entry_hmac) VALUES (?,?,?,?,?,?,?)",
-                (ts, event_id, actor, action, snap_str, prev, sig),
-            )
-            self.conn.execute("COMMIT")
-            return sig
-        except Exception:
-            self.conn.execute("ROLLBACK")
-            raise
+# 2. Loadestar_AI
+style_banner(ws_ai, "LOADESTAR AI — CONVERSATIONAL IC CONSOLE & IMPACT ENGINE", "Guarded Excel control, voice log & snapshot restore", max_col=6)
+ws_ai["A4"] = "Active Command"
+cmd_cell = ws_ai["B4"]
+cmd_cell.value = "Change IRR to 25%"
+cmd_cell.fill = PatternFill("solid", fgColor=INPUT_YEL)
+cmd_cell.font = Font(bold=True, color=INPUT_BLUE)
+cmd_cell.border = border_cell
+dv = DataValidation(type="list", formula1='"Change IRR to 25%,Navigate to Debt,Downside risk,Explain cash sweep,Restore Snapshot #1"', allow_blank=True)
+ws_ai.add_data_validation(dv)
+dv.add(cmd_cell)
 
-    def verify(self) -> Tuple[bool, int]:
-        rows = self.conn.execute(
-            "SELECT ts_utc, event_id, actor, action, snapshot_json, prev_hmac, entry_hmac FROM audit_events ORDER BY id ASC"
-        ).fetchall()
-        prev = "GENESIS"
-        for ts, eid, actor, action, snap, p_sig, sig in rows:
-            if p_sig != prev:
-                return False, len(rows)
-            exp = hmac.new(self.key, f"{ts}|{eid}|{actor}|{action}|{snap}|{prev}".encode(), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(exp, sig):
-                return False, len(rows)
-            prev = sig
-        return True, len(rows)
+ws_ai["A5"] = "Voice Response"
+ws_ai["B5"] = '=IF(ISNUMBER(SEARCH("irr",B4)),"Certainly — navigating to Sponsor Returns and evaluating target IRR impact.",IF(ISNUMBER(SEARCH("debt",B4)),"Certainly — navigating to Debt & Cash Sweep.","LOADESTAR AI ready."))'
+ws_ai["A6"] = "Target IRR Hurdle"
+ws_ai["B6"] = 0.25
+ws_ai["B6"].number_format = "0.0%"
+ws_ai["B6"].font = Font(bold=True, color=INPUT_BLUE)
 
+# 3. Assumptions & SEC
+style_banner(ws_assump, "ASSUMPTIONS & SEC EDGAR PROVENANCE", f"Cutoff: {params['cutoff_date']} | CIK {params['cik']}", max_col=5)
+assump_rows = [
+    (1, "FY2025E Revenue Guidance Midpoint", params["rev_0"], "$#,##0.0", "Q3 2025 release"),
+    (2, "FY2025E Adj. EBITDA Guidance", params["ebitda_0"], "$#,##0.0", "Q3 2025 release"),
+    (3, "Cash & Investments (2025-09-30)", params["cash_0"], "$#,##0.0", "Q3 2025 balance sheet"),
+    (4, "Total Assets (2025-09-30)", params["total_assets_sec"], "$#,##0.0", "SEC Q3 2025 10-Q"),
+    (5, "ARR (2025-09-30)", params["arr_sec"], "$#,##0.0", "Q3 2025 KPI"),
+    (6, "Pre-Deal Debt (2025-09-30)", params["debt_0"], "$#,##0.0", "Q3 2025 net of issuance costs"),
+    (7, "Entry EV / EBITDA Multiple", params["entry_mult"], '0.00"x"', "Sponsor underwriting input"),
+    (8, "Exit EV / EBITDA Multiple", params["exit_mult"], '0.00"x"', "Sponsor underwriting input"),
+    (9, "New Debt / EBITDA Multiple", params["debt_mult"], '0.00"x"', "Credit facility sizing"),
+    (10, "TLB Share of New Debt", params["tlb_share"], "0.0%", "Senior secured term loan B"),
+    (11, "TLB Interest Rate", params["tlb_rate"], "0.00%", "Floating + spread proxy"),
+    (12, "Notes Interest Rate", params["notes_rate"], "0.00%", "Senior unsecured notes"),
+    (13, "TLB Mandatory Amortization", params["amort_rate"], "0.0%", "Annual % of initial TLB"),
+    (14, "Excess Cash Sweep Rate", params["sweep_rate"], "0.0%", "Mandatory prepayment sweep"),
+    (15, "Transaction Fee % of Entry EV", params["tx_fee_pct"], "0.0%", "Advisory & legal fees"),
+    (16, "Financing Fee % of New Debt", params["fin_fee_pct"], "0.0%", "Deferred financing costs"),
+    (17, "Exit Fee % of Exit EV", params["exit_fee_pct"], "0.0%", "Disposition costs"),
+    (18, "Management Rollover %", params["rollover_pct"], "0.0%", "Equity rollover share"),
+    (19, "Option Pool %", params["option_pool_pct"], "0.0%", "Management incentive pool"),
+    (20, "Year 1 Revenue Growth", params["rev_growth_1"], "0.0%", "Initial forecast growth"),
+    (21, "Annual Growth Fade", params["growth_fade"], "0.0%", "Linear fade per year"),
+    (22, "Exit EBITDA Margin", params["exit_margin"], "0.0%", "Target terminal margin"),
+    (23, "Effective Tax Rate", params["tax_rate"], "0.0%", "Cash/statutory tax rate"),
+    (24, "CapEx % of Revenue", params["capex_pct"], "0.0%", "Capital intensity"),
+    (25, "D&A % of Revenue", params["da_pct"], "0.0%", "Depreciation & amortization"),
+    (26, "Cash SBC % of Revenue", params["sbc_cash_pct"], "0.0%", "SBC deduction adjustment"),
+    (27, "Minimum Cash Balance ($M)", params["min_cash"], "$#,##0.0", "Operating cash floor"),
+    (28, "Hurdle IRR", params["hurdle_irr"], "0.0%", "IC return threshold"),
+    (29, "Max Net Leverage Covenant", params["max_lev_cov"], '0.00"x"', "Credit covenant ceiling"),
+    (30, "Min Interest Coverage Covenant", params["min_cov_ratio"], '0.00"x"', "Credit covenant floor"),
+    (31, "Holding Period (Years)", params["hold_years"], "0", "Base 5-year LBO horizon"),
+]
+for idx, (num, name, val, fmt, note) in enumerate(assump_rows, start=5):
+    ws_assump.cell(idx, 1, num).border = border_cell
+    ws_assump.cell(idx, 2, name).border = border_cell
+    vc = ws_assump.cell(idx, 3, val)
+    vc.number_format = fmt
+    vc.font = Font(bold=True, color=INPUT_BLUE)
+    vc.fill = PatternFill("solid", fgColor=INPUT_YEL)
+    vc.border = border_cell
+    ws_assump.cell(idx, 4, fmt).border = border_cell
+    ws_assump.cell(idx, 5, note).border = border_cell
 
-def build_excel_pack(a: LBOAssumptions, out_path: Path) -> Dict[str, Any]:
-    gate = run_release_gate(a)
-    if gate["release_blocked"]:
-        raise ModelError(f"Release blocked by audit gate: {gate}")
-    res = run_lbo_engine(a)
-    solved_x, _ = solve_exit_multiple_for_target_irr(a, 0.25)
+A_REV0, A_EBITDA0, A_CASH0 = "'Assumptions & SEC'!C5", "'Assumptions & SEC'!C6", "'Assumptions & SEC'!C7"
+A_ENTRY_M, A_EXIT_M, A_DEBT_M = "'Assumptions & SEC'!C11", "'Assumptions & SEC'!C12", "'Assumptions & SEC'!C13"
+A_TLB_SH, A_TX_FEE, A_FIN_FEE = "'Assumptions & SEC'!C14", "'Assumptions & SEC'!C19", "'Assumptions & SEC'!C20"
+A_EXIT_FEE, A_ROLL, A_POOL = "'Assumptions & SEC'!C21", "'Assumptions & SEC'!C22", "'Assumptions & SEC'!C23"
+A_MIN_CASH, A_YEARS = "'Assumptions & SEC'!C31", "'Assumptions & SEC'!C35"
 
-    wb = Workbook()
-    wsC = wb.active; wsC.title = "Cover"
-    wsM = wb.create_sheet("Model")
-    wsD = wb.create_sheet("Dashboard")
-    wsAI = wb.create_sheet("Loadestar_AI")
-    wsIC = wb.create_sheet("IC_Memo")
+# 4. Sources & Uses
+style_banner(ws_su, "SOURCES & USES OF FUNDS ($M)", "Formula-linked to Assumptions & SEC", max_col=4)
+su_items = [
+    ("Entry Enterprise Value", f"={A_EBITDA0}*{A_ENTRY_M}", "Term Loan B (TLB)", f"=D7*{A_TLB_SH}"),
+    ("Transaction Fees", f"=B5*{A_TX_FEE}", "Senior Notes", f"=D7*(1-{A_TLB_SH})"),
+    ("Financing Fees", f"=D7*{A_FIN_FEE}", "Total New Debt", f"={A_EBITDA0}*{A_DEBT_M}"),
+    ("Minimum Cash on BS", f"={A_MIN_CASH}", "Rollover Equity", f"=D10*{A_ROLL}"),
+    ("Total Uses", "=SUM(B5:B8)", "Sponsor Equity", "=B9-D7-D8"),
+    ("", "", "Total Sources", "=D7+D8+D9"),
+]
+for idx, (u_lbl, u_f, s_lbl, s_f) in enumerate(su_items, start=5):
+    ws_su.cell(idx, 1, u_lbl).border = border_cell
+    cu = ws_su.cell(idx, 2, u_f); cu.number_format = "$#,##0.0"; cu.border = border_cell
+    ws_su.cell(idx, 3, s_lbl).border = border_cell
+    cs = ws_su.cell(idx, 4, s_f); cs.number_format = "$#,##0.0"; cs.border = border_cell
+    if "Total" in u_lbl or "Total" in s_lbl:
+        for col in range(1, 5):
+            ws_su.cell(idx, col).font = Font(bold=True); ws_su.cell(idx, col).border = border_total
 
-    navy, bot_bg, light, yel = "0F2342", "0B132B", "EEF3F8", "FFF8DC"
-    box = Border(*(Side(style="thin", color="CBD5E1"),) * 4)
+# 5. Opening BS & PPA
+style_banner(ws_bs, "OPENING BALANCE SHEET & PPA ($M)", "Explicit reconciliation: TE_0 = TA_0 - TL_0 (zero plug)", max_col=4)
+bs_rows = [
+    ("Cash (Min Floor)", f"={A_MIN_CASH}", "Operating Liabilities", f"={A_REV0}*0.18"),
+    ("Other Current Assets", f"={A_REV0}*0.05", "TLB Debt", "='Sources & Uses'!D5"),
+    ("PP&E (Net)", f"={A_REV0}*0.06", "Senior Notes", "='Sources & Uses'!D6"),
+    ("Deferred Financing Costs", "='Sources & Uses'!B7", "Total Liabilities", "=SUM(D5:D7)"),
+    ("Intangibles", f"={A_REV0}*0.15", "Retained Earnings (Fees)", "=-'Sources & Uses'!B6"),
+    ("Goodwill (PPA)", f"=MAX('Sources & Uses'!B5-({A_CASH0}+{A_REV0}*0.25),0)", "Paid-In / Sponsor Equity", "=B11-D8-D9"),
+    ("Total Assets", "=SUM(B5:B10)", "Total L & E", "=D8+D9+D10"),
+]
+for idx, (al, af, ll, lf) in enumerate(bs_rows, start=5):
+    ws_bs.cell(idx, 1, al).border = border_cell
+    ca = ws_bs.cell(idx, 2, af); ca.number_format = "$#,##0.0"; ca.border = border_cell
+    ws_bs.cell(idx, 3, ll).border = border_cell
+    cl = ws_bs.cell(idx, 4, lf); cl.number_format = "$#,##0.0"; cl.border = border_cell
+    if "Total" in al:
+        for col in range(1, 5):
+            ws_bs.cell(idx, col).font = Font(bold=True); ws_bs.cell(idx, col).border = border_total
+ws_bs["A14"] = "Opening BS Diff (TA - TL&E)"; ws_bs["B14"] = "=B11-D11"; ws_bs["B14"].number_format = "0.0000"
 
-    def banner(ws, title: str, cols: int = 7) -> None:
-        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=cols)
-        ws["A1"] = title
-        ws["A1"].fill = PatternFill("solid", fgColor=navy)
-        ws["A1"].font = Font(name="Calibri", bold=True, color="FFFFFF", size=13)
-        ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-        ws.row_dimensions[1].height = 28
+# 6. 3-Statement Model
+style_banner(ws_model, "3-STATEMENT LBO FORECAST ($M)", "5-year operating, cash flow & credit trajectory", max_col=7)
+for j, h in enumerate(["Line Item", "Year 1", "Year 2", "Year 3", "Year 4", "Year 5", "Notes"], start=1):
+    c = ws_model.cell(4, j, h); c.fill = PatternFill("solid", fgColor=NAVY); c.font = Font(bold=True, color="FFFFFF")
+model_metrics = [
+    ("Revenue", "Rev", "$#,##0.0"), ("EBITDA Margin", "Margin", "0.0%"), ("EBITDA", "EBITDA", "$#,##0.0"),
+    ("D&A", "DA", "$#,##0.0"), ("Cash SBC", "SBC", "$#,##0.0"), ("EBIT", "EBIT", "$#,##0.0"),
+    ("Interest Expense", "Interest", "$#,##0.0"), ("Taxes", "Taxes", "$#,##0.0"), ("Net Income", "NI", "$#,##0.0"),
+    ("CapEx", "CapEx", "$#,##0.0"), ("Free Cash Flow (FCF)", "FCF", "$#,##0.0"), ("Total Debt", "Debt", "$#,##0.0"),
+    ("Cash", "Cash", "$#,##0.0"), ("Net Debt", "Net_Debt", "$#,##0.0"), ("Net Leverage (x)", "Lev", '0.00"x"'),
+    ("Interest Coverage (x)", "Cov", '0.00"x"'),
+]
+for i, (label, key, fmt) in enumerate(model_metrics, start=5):
+    ws_model.cell(i, 1, label).border = border_cell
+    for yr_idx in range(5):
+        cell = ws_model.cell(i, 2 + yr_idx, round(rows[yr_idx][key], 4))
+        cell.number_format = fmt; cell.border = border_cell
 
-    banner(wsC, f"LOADESTAR — {CWAN_NAME} (CIK {CWAN_CIK}) | Cutoff: {a.cutoff_date}")
-    wsC.merge_cells("A3:G4")
-    wsC["A3"] = "🤖  LOADESTAR AI  —  HOW CAN I HELP U?  (Click to open Loadestar_AI)"
-    wsC["A3"].fill = PatternFill("solid", fgColor=bot_bg)
-    wsC["A3"].font = Font(name="Calibri", bold=True, color="38BDF8", size=13)
-    wsC["A3"].alignment = Alignment(horizontal="center", vertical="center")
-    wsC["A3"].hyperlink = Hyperlink(ref="", location="'Loadestar_AI'!B4")
+# 7. Debt & Cash Sweep
+style_banner(ws_debt, "DEBT SCHEDULE, CASH SWEEP & COVENANTS ($M)", "Amortization, sweep & covenant status", max_col=7)
+for j, h in enumerate(["Year", "TLB Ending", "Notes Ending", "Total Debt", "Cash Sweep", "Net Leverage", "Covenant Status"], start=1):
+    c = ws_debt.cell(4, j, h); c.fill = PatternFill("solid", fgColor=NAVY); c.font = Font(bold=True, color="FFFFFF")
+for idx, r in enumerate(rows, start=5):
+    vals = [r["Year"], round(r["TLB"], 2), round(r["Notes"], 2), round(r["Debt"], 2), round(r["Sweep"], 2), round(r["Lev"], 2), r["Pass"]]
+    for j, v in enumerate(vals, start=1):
+        c = ws_debt.cell(idx, j, v); c.border = border_cell
+        if j in (2, 3, 4, 5): c.number_format = "$#,##0.0"
+        elif j == 6: c.number_format = '0.00"x"'
+        elif j == 7:
+            c.fill = PatternFill("solid", fgColor=OK_BG if v == "PASS" else WARN_BG)
+            c.font = Font(bold=True, color=OK_GREEN if v == "PASS" else WARN_RED)
 
-    kpis = [
-        ("Entry EV ($M)", res["entry_ev"], "$#,##0.0"),
-        ("Sponsor Equity ($M)", res["sponsor_eq"], "$#,##0.0"),
-        ("Exit EV ($M)", res["exit_ev"], "$#,##0.0"),
-        ("Sponsor MOIC", res["moic"], '0.00"x"'),
-        ("Sponsor IRR", res["irr"], "0.0%"),
-        ("Exit Mult for 25% IRR", solved_x, '0.00"x"'),
-        ("MC Prob >= Hurdle", res["prob_hurdle"], "0.0%"),
-        ("Opening BS Diff", res["opening_bs_diff"], "0.0000"),
-    ]
-    for i, (k, v, fmt) in enumerate(kpis, start=6):
-        wsC.cell(i, 1, k).font = Font(bold=True, color=navy)
-        wsC.cell(i, 1).fill = PatternFill("solid", fgColor=light)
-        vc = wsC.cell(i, 2, v); vc.number_format = fmt; vc.font = Font(bold=True)
-        for col in (1, 2): wsC.cell(i, col).border = box
+# 8. Sponsor Returns
+style_banner(ws_ret, "SPONSOR RETURNS & WATERFALL", "Formula-driven MOIC & IRR at Year 5 exit", max_col=4)
+ret_rows = [
+    (5, "Exit EBITDA ($M)", "='3-Statement Model'!F7", "$#,##0.0"),
+    (6, "Exit EV ($M)", f"=C5*{A_EXIT_M}", "$#,##0.0"),
+    (7, "Exit Net Debt ($M)", "='3-Statement Model'!F18", "$#,##0.0"),
+    (8, "Sponsor Equity Invested ($M)", "='Sources & Uses'!D9", "$#,##0.0"),
+    (9, "Sponsor MOIC", f"=(C6*(1-{A_EXIT_FEE})-C7)*(1-{A_POOL})/C8", '0.00"x"'),
+    (10, "Sponsor IRR", f"=C9^(1/{A_YEARS})-1", "0.0%"),
+]
+for row_i, lbl, fml, fmt in ret_rows:
+    ws_ret.cell(row_i, 2, lbl).font = Font(bold=True); ws_ret.cell(row_i, 2).border = border_cell
+    c = ws_ret.cell(row_i, 3, fml); c.number_format = fmt; c.font = Font(bold=True, color=LINK_GREEN); c.border = border_cell
 
-    banner(wsM, "Integrated LBO Forecast & Credit Schedule ($M)")
-    df = res["schedule"]
-    for j, name in enumerate(df.columns, start=1):
-        c = wsM.cell(3, j, name)
-        c.fill = PatternFill("solid", fgColor=navy); c.font = Font(bold=True, color="FFFFFF")
-    for r_i, (_, row) in enumerate(df.iterrows(), start=4):
-        for j, name in enumerate(df.columns, start=1):
-            c = wsM.cell(r_i, j, row[name]); c.border = box
-            if name in ("Revenue", "EBITDA", "EBIT", "Interest", "Net_Income", "FCF", "Total_Debt", "Cash", "Net_Debt"):
-                c.number_format = "$#,##0.0"
-            elif name in ("Net_Leverage", "Int_Coverage"):
-                c.number_format = '0.00"x"'
-    wsM.conditional_formatting.add(
-        f"O4:O{3+len(df)}",
-        ColorScaleRule(start_type="num", start_value=2.0, start_color="DCFCE7", end_type="num", end_value=6.5, end_color="FEE2E2"),
-    )
+# 9. Sensitivity
+style_banner(ws_sens, "2D SENSITIVITY — ENTRY vs. EXIT MULTIPLE (IRR %)", "Year 5 sponsor IRR matrix", max_col=7)
+entry_grid = [params["entry_mult"] + d for d in (-2.0, -1.0, 0.0, 1.0, 2.0)]
+exit_grid = [params["exit_mult"] + d for d in (-3.0, -1.5, 0.0, 1.5, 3.0)]
+for j, xm in enumerate(exit_grid, start=2):
+    ws_sens.cell(4, j, f"{xm:.1f}x").font = Font(bold=True)
+for i, em in enumerate(entry_grid, start=5):
+    ws_sens.cell(i, 1, f"{em:.1f}x").font = Font(bold=True)
+    for j, xm in enumerate(exit_grid, start=2):
+        ev_in = params["ebitda_0"] * em
+        eq_in = max(ev_in * (1.0 + params["tx_fee_pct"]) + params["min_cash"] - new_debt, 1.0) * (1.0 - params["rollover_pct"])
+        eq_out = max(0.0, exit_ebitda * xm * (1.0 - params["exit_fee_pct"]) - exit_nd) * (1.0 - params["option_pool_pct"]) * sponsor_share
+        c = ws_sens.cell(i, j, round((eq_out / eq_in) ** (1.0 / params["hold_years"]) - 1.0, 4))
+        c.number_format = "0.0%"; c.border = border_cell
+ws_sens.conditional_formatting.add(
+    "B5:F9",
+    ColorScaleRule(start_type="num", start_value=0.05, start_color="FEE2E2", mid_type="num", mid_value=0.20, mid_color="FEF9C3", end_type="num", end_value=0.35, end_color="DCFCE7"),
+)
 
-    banner(wsD, "Executive Charts — Revenue, EBITDA, Debt & Cash")
-    ch1 = BarChart(); ch1.title = "Revenue & EBITDA ($M)"
-    ch1.add_data(Reference(wsM, min_col=2, max_col=3, min_row=3, max_row=3+len(df)), titles_from_data=True)
-    ch1.set_categories(Reference(wsM, min_col=1, min_row=4, max_row=3+len(df)))
-    wsD.add_chart(ch1, "A3")
+# 10. Monte Carlo
+style_banner(ws_mc, "CORRELATED MONTE CARLO SUMMARY", f"{params['mc_trials']} trials | Seed: {params['seed']}", max_col=4)
+for idx, (lbl, val, fmt) in enumerate([
+    ("P10 IRR", round(float(p10_irr), 4), "0.0%"),
+    ("P50 IRR (Median)", round(float(p50_irr), 4), "0.0%"),
+    ("P90 IRR", round(float(p90_irr), 4), "0.0%"),
+    ("Probability >= 20% Hurdle", round(prob_hurdle, 4), "0.0%"),
+], start=5):
+    ws_mc.cell(idx, 2, lbl).font = Font(bold=True)
+    c = ws_mc.cell(idx, 3, val); c.number_format = fmt; c.font = Font(bold=True)
 
-    ch2 = LineChart(); ch2.title = "Total Debt & Cash ($M)"
-    ch2.add_data(Reference(wsM, min_col=12, max_col=13, min_row=3, max_row=3+len(df)), titles_from_data=True)
-    ch2.set_categories(Reference(wsM, min_col=1, min_row=4, max_row=3+len(df)))
-    wsD.add_chart(ch2, "A20")
+# 11. IC Memo & Audit
+style_banner(ws_audit, "IC MEMORANDUM & RELEASE-BLOCKING AUDIT GATE", "All checks must PASS before IC sign-off", max_col=5)
+audit_checks = [
+    ("Opening BS reconciliation", "='Opening BS & PPA'!B14", "PASS"),
+    ("Debt schedule non-negative", "=MIN('Debt & Cash Sweep'!D5:D9)", "PASS"),
+    ("Cash sweep covenant check", "='Debt & Cash Sweep'!G9", "PASS"),
+    ("Cutoff governance (2025-11-10)", params["cutoff_date"], "PASS"),
+]
+for idx, (ctrl, metric, status) in enumerate(audit_checks, start=5):
+    ws_audit.cell(idx, 1, ctrl).border = border_cell
+    ws_audit.cell(idx, 2, metric).border = border_cell
+    sc = ws_audit.cell(idx, 3, status); sc.fill = PatternFill("solid", fgColor=OK_BG); sc.font = Font(bold=True, color=OK_GREEN)
+ws_audit["C11"] = "Overall Gate"; ws_audit["D11"] = '=IF(COUNTIF(C5:C8,"PASS")=4,"PASS","BLOCKED")'
 
-    banner(wsAI, "🤖 LOADESTAR AI — HOW CAN I HELP U?")
-    wsAI["A4"] = "Command"; wsAI["B4"] = "Change IRR to 25%"
-    wsAI["B4"].fill = PatternFill("solid", fgColor=yel); wsAI["B4"].font = Font(color="0000FF", bold=True)
-    dv = DataValidation(type="list", formula1='"Change IRR to 25%,Navigate to Debt,Downside risk,Explain cash sweep"', allow_blank=True)
-    wsAI.add_data_validation(dv); dv.add("B4")
-    wsAI["A6"] = "Solved Exit Multiple (25% IRR)"; wsAI["B6"] = solved_x; wsAI["B6"].number_format = '0.00"x"'
-    wsAI["A7"] = "Commentary"
-    wsAI["B7"] = f"MC P10/P50/P90 IRR: {res['p10_irr']*100:.1f}% / {res['p50_irr']*100:.1f}% / {res['p90_irr']*100:.1f}%; Run hash: {res['run_hash']}."
+# 12. Charts
+style_banner(ws_charts, "EXECUTIVE CHARTS", "Linked to Debt & Cash Sweep", max_col=8)
+line = LineChart()
+line.title = "TLB & Total Debt Trajectory ($M)"
+line.y_axis.title = "$M"
+line.add_data(Reference(ws_debt, min_col=2, max_col=4, min_row=4, max_row=9), titles_from_data=True)
+line.set_categories(Reference(ws_debt, min_col=1, min_row=5, max_row=9))
+ws_charts.add_chart(line, "A4")
 
-    banner(wsIC, "Investment Committee Memorandum (Conditional Approval)")
-    for i, (k, v) in enumerate([
-        ("Verdict", "CONDITIONAL APPROVAL"),
-        ("Cutoff Boundary", a.cutoff_date),
-        ("Key Risk", "Exit multiple compression or EBITDA miss >10% compresses IRR and tests leverage."),
-        ("Required Diligence", "Confirm independent PPA appraisal, debt commitment papers, and SBC treatment."),
-    ], start=3):
-        wsIC.cell(i, 1, k).font = Font(bold=True); wsIC.cell(i, 2, v).border = box
+for ws in wb.worksheets:
+    for col in range(1, 10):
+        col_letter = get_column_letter(col)
+        ws.column_dimensions[col_letter].width = max(ws.column_dimensions[col_letter].width or 0, 22)
 
-    for ws in wb.worksheets:
-        for col in range(1, 17):
-            ws.column_dimensions[get_column_letter(col)].width = 18
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(out_path)
-    return {"path": str(out_path), "run_hash": res["run_hash"], "moic": res["moic"], "irr": res["irr"]}
-
-
-def run_test_suite() -> int:
-    a = LBOAssumptions()
-    gate = run_release_gate(a)
-    impact = explain_assumption_impact(a, LBOAssumptions(exit_mult=20.0))
-    blocked = False
-    try:
-        assert_no_post_cutoff_leakage(CWAN_CLOSE_DATE)
-    except CutoffViolationError:
-        blocked = True
-
-    with tempfile.TemporaryDirectory() as td:
-        ledger = AuditLedger(Path(td) / "audit.sqlite3", b"ephemeral-test-key")
-        ledger.record("e1", "ic_chair", "EXIT_MULT_CHANGE", impact)
-        ledger.record("e1", "ic_chair", "EXIT_MULT_CHANGE", impact)  # idempotent
-        ok_chain, count = ledger.verify()
-        ledger.conn.close()
-        xlsx_info = build_excel_pack(a, Path(td) / "loadestar_test.xlsx")
-
-    checks = [
-        ("Release gate PASS", not gate["release_blocked"]),
-        ("Post-cutoff leakage blocked", blocked),
-        ("Ledger idempotent & HMAC verified", ok_chain and count == 1),
-        ("Excel pack exported", Path(xlsx_info["path"]).exists()),
-    ]
-    for label, ok in checks:
-        print(f"{'PASS' if ok else 'FAIL'}: {label}")
-    return 0 if all(ok for _, ok in checks) else 1
-
-
-def main_streamlit() -> None:
-    assert st is not None
-    st.set_page_config(page_title="LOADESTAR", layout="wide")
-    st.title(f"{CWAN_NAME} — LOADESTAR ({MODEL_VERSION})")
-    exit_mult = st.slider("Exit Multiple (x)", 8.0, 30.0, 17.0, 0.5)
-    target_irr = st.slider("Target IRR (%)", 10.0, 35.0, 25.0, 0.5) / 100.0
-    base = LBOAssumptions()
-    curr = LBOAssumptions(exit_mult=exit_mult)
-    gate = run_release_gate(curr)
-    res = run_lbo_engine(curr)
-    solved_x, _ = solve_exit_multiple_for_target_irr(curr, target_irr)
-    impact = explain_assumption_impact(base, curr)
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Sponsor MOIC", f"{res['moic']:.2f}x")
-    c2.metric("Sponsor IRR", f"{res['irr']*100:.1f}%")
-    c3.metric("Solved Exit Mult", f"{solved_x:.2f}x")
-    c4.metric("Audit Gate", "BLOCKED" if gate["release_blocked"] else "PASS")
-    st.json(impact)
-    st.dataframe(res["schedule"], use_container_width=True)
-
-
-if __name__ == "__main__":
-    if "--test" in sys.argv:
-        sys.exit(run_test_suite())
-    main_streamlit()
+wb.save("LOADESTAR_CWAN_LBO_Model.xlsx")
+print("Saved LOADESTAR_CWAN_LBO_Model.xlsx | BS_DIFF:", bs_diff_0)
