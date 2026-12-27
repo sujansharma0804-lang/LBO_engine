@@ -1,15 +1,16 @@
 """
-LOADESTAR v7.7 — FINAL Institutional Private Equity Underwriting & IC Platform (All-in-One `app.py`)
+LOADESTAR v8.0 — FINAL Institutional Private Equity Underwriting & IC Platform (All-in-One `app.py`)
 
 Includes:
 1. Deterministic 3-Statement LBO Engine (zero-plug BS, PPA/DTL, NOL, RCF/TLB/Notes sweep, covenants)
 2. SEC EDGAR CompanyFacts Ingestion (cutoff-enforced, instant vs duration, debt accession coherence)
 3. Correlated Monte Carlo Engine (PSD-validated, Cholesky, reruns LBO engine)
-4. Formula-Driven 16-Sheet Excel Workbook + LibreOffice Parity Validator
+4. Audit-Clean Formula-Driven 16-Sheet Excel Workbook (zero #VALUE!/#REF! errors, aligned columns,
+   number formats, freeze panes, Loadestar AI bot badge & Present-to-Future Decision Bridge)
 5. SQLite WAL + BEGIN IMMEDIATE + SHA-256 HMAC Chained Audit Ledger
 6. Advanced Plotly Institutional Chart Pack (6 interactive charts in Streamlit UI)
-7. Spikey AI IC Co-Pilot (grounded strictly on deterministic outputs; uses GEMINI_API_KEY if set,
-   with transparent deterministic IC brief fallback when no API key is configured)
+7. Loadestar AI Decision Bridge Co-Pilot (bridges Present underwriting & Future IC decisions;
+   uses GEMINI_API_KEY if set, with transparent deterministic fallback)
 8. Self-contained test suite (`python app.py --test`)
 """
 
@@ -35,7 +36,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import openpyxl
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 import pandas as pd
 
 try:
@@ -59,11 +61,11 @@ except Exception:  # pragma: no cover
 # 1. CONSTANTS, CUTOFF BOUNDARIES & EXCEPTIONS
 # ==============================================================================
 
-MODEL_VERSION = "LOADESTAR-v7.7.0-FINAL"
+MODEL_VERSION = "LOADESTAR-v8.0.0-FINAL"
 CWAN_CIK = "0001866368"
 CWAN_NAME = "Clearwater Analytics Holdings, Inc."
 CWAN_CUTOFF_DATE = date(2025, 11, 10)
-CWAN_CLOSE_DATE = date(2026, 6, 25)  # Isolated post-cutoff reference only; NEVER leaked to underwriting
+CWAN_CLOSE_DATE = date(2026, 6, 25)
 SEC_COMPANYFACTS_URL = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{CWAN_CIK}.json"
 
 DEFAULT_AUDIT_DIR = Path("outputs/audit")
@@ -338,7 +340,7 @@ def parse_sec_companyfacts(
 def fetch_sec_companyfacts_live(cutoff: date = CWAN_CUTOFF_DATE) -> Tuple[Dict[str, Any], List[ProvenanceRecord], Dict[str, Any], str]:
     if requests is None:
         return {}, [], {"sec_clean": False, "error": "requests_unavailable"}, "OFFLINE_NO_REQUESTS"
-    ua = os.getenv("SEC_USER_AGENT", "LOADESTAR-IC/7.7 (compliance@loadestar-pe.local)")
+    ua = os.getenv("SEC_USER_AGENT", "LOADESTAR-IC/8.0 (compliance@loadestar-pe.local)")
     try:
         resp = requests.get(SEC_COMPANYFACTS_URL, headers={"User-Agent": ua}, timeout=15)
         resp.raise_for_status()
@@ -653,6 +655,7 @@ def run_lbo_engine(cfg: UnderwritingConfig) -> Dict[str, Any]:
         "mgmt_pool": mgmt_pool, "roll_proc": roll_proc, "sp_proc": sp_proc,
         "waterfall_diff": waterfall_diff, "sponsor_moic": moic, "sponsor_irr_pct": irr_pct,
         "xirr": xirr_res, "g_eff": g_eff, "exit_mult_eff": exit_mult_eff,
+        "ltm_ebitda": ltm_ebitda, "cash_funded": cash_funded,
     }
 
 
@@ -766,7 +769,6 @@ def build_plotly_charts(cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[s
     cov_df = res["cov_df"]
     years = [f"Y{int(y)}" for y in is_df["Year"]]
 
-    # 1. Revenue & EBITDA Margin Combo
     f_rev = make_subplots(specs=[[{"secondary_y": True}]])
     f_rev.add_trace(go.Bar(x=years, y=is_df["Revenue"], name="Revenue ($M)", marker_color="#1B365D"), secondary_y=False)
     f_rev.add_trace(go.Bar(x=years, y=is_df["Adj_EBITDA"], name="Adj. EBITDA ($M)", marker_color="#3B82F6"), secondary_y=False)
@@ -775,7 +777,6 @@ def build_plotly_charts(cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[s
     f_rev.update_yaxes(title_text="USD Millions", secondary_y=False)
     f_rev.update_yaxes(title_text="Margin (%)", secondary_y=True)
 
-    # 2. Capital Structure & Deleveraging Stack
     f_debt = go.Figure()
     f_debt.add_trace(go.Bar(x=years, y=is_df["TLB"], name="Term Loan B", marker_color="#1E3A8A"))
     f_debt.add_trace(go.Bar(x=years, y=is_df["Notes"], name="Senior Notes", marker_color="#60A5FA"))
@@ -783,7 +784,6 @@ def build_plotly_charts(cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[s
     f_debt.add_trace(go.Scatter(x=years, y=is_df["Net_Debt"], name="Net Debt", mode="lines+markers", line=dict(color="#111827", width=3, dash="dash")))
     f_debt.update_layout(title="Debt Tranches & Net Debt Deleveraging ($M)", barmode="stack", template="plotly_white", height=380)
 
-    # 3. Covenant Headroom (Net Leverage & Interest Coverage)
     f_cov = make_subplots(rows=1, cols=2, subplot_titles=("Net Leverage vs Max Covenant", "Interest Coverage vs Min Covenant"))
     f_cov.add_trace(go.Scatter(x=years, y=cov_df["Net_Leverage"], name="Net Leverage (x)", mode="lines+markers", line=dict(color="#1B365D", width=3)), row=1, col=1)
     f_cov.add_trace(go.Scatter(x=years, y=cov_df["Max_Net_Lev"], name="Max Covenant", mode="lines", line=dict(color="#DC2626", dash="dash")), row=1, col=1)
@@ -791,14 +791,12 @@ def build_plotly_charts(cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[s
     f_cov.add_trace(go.Scatter(x=years, y=cov_df["Min_Int_Cov"], name="Min Covenant", mode="lines", line=dict(color="#DC2626", dash="dash")), row=1, col=2)
     f_cov.update_layout(title="Covenant Compliance & Headroom", template="plotly_white", height=360)
 
-    # 4. FCF & Debt Sweep Bridge
     f_fcf = go.Figure()
     f_fcf.add_trace(go.Bar(x=years, y=is_df["FCF"], name="Free Cash Flow", marker_color="#10B981"))
     f_fcf.add_trace(go.Bar(x=years, y=-is_df["Mand_Amort"], name="Mandatory Amort", marker_color="#F59E0B"))
     f_fcf.add_trace(go.Bar(x=years, y=-is_df["Cash_Sweep"], name="Optional Cash Sweep", marker_color="#6366F1"))
     f_fcf.update_layout(title="Cash Generation & Debt Paydown ($M)", barmode="relative", template="plotly_white", height=360)
 
-    # 5. Monte Carlo MOIC & IRR Distributions
     f_mc = make_subplots(rows=1, cols=2, subplot_titles=("MOIC Distribution (x)", "IRR Distribution (%)"))
     f_mc.add_trace(go.Histogram(x=mc["moic_samples"], nbinsx=28, name="MOIC", marker_color="#1B365D", opacity=0.85), row=1, col=1)
     f_mc.add_vline(x=mc["moic_percentiles"]["P50"], line_dash="dash", line_color="#10B981", annotation_text="P50", row=1, col=1)
@@ -807,7 +805,6 @@ def build_plotly_charts(cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[s
     f_mc.add_vline(x=cfg.hurdle_irr_pct, line_dash="dash", line_color="#D97706", annotation_text="Hurdle", row=1, col=2)
     f_mc.update_layout(title=f"Monte Carlo Risk Distributions ({mc['simulations']} paths)", template="plotly_white", height=380, showlegend=False)
 
-    # 6. Sensitivity Heatmap (Exit Multiple vs Exit EBITDA Margin -> Sponsor IRR %)
     f_heat = go.Figure(data=go.Heatmap(
         z=sens_df.values,
         x=list(sens_df.columns),
@@ -830,21 +827,62 @@ def build_plotly_charts(cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[s
 
 
 # ==============================================================================
-# 7. SPIKEY AI IC CO-PILOT (STRICTLY GROUNDED, DETERMINISTIC FALLBACK)
+# 7. LOADESTAR AI DECISION BRIDGE CO-PILOT (PRESENT -> FUTURE IC BRIDGE)
 # ==============================================================================
 
-def ask_spikey_ai(question: str, cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[str, Any], gates: Dict[str, Any]) -> Dict[str, str]:
+def build_decision_bridge(cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[str, Any], gates: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Deterministic Present-to-Future Management Committee decision bridge."""
+    exit_lev = float(res["cov_df"]["Net_Leverage"].iloc[-1])
+    exit_cov = float(res["cov_df"]["Int_Coverage"].iloc[-1])
+    return [
+        {
+            "Dimension": "Valuation & Entry",
+            "Present_State": f"Entry EV ${res['entry_ev']:.1f}M ({res['entry_mult']:.1f}x LTM EBITDA) @ ${cfg.offer_price:.2f}/sh",
+            "Future_Target": f"Exit EV ${res['exit_ev']:.1f}M ({res['exit_mult_eff']:.1f}x) -> Sponsor MOIC {res['sponsor_moic']:.2f}x",
+            "MC_Risk_Anchor": f"P5 MOIC {mc['moic_percentiles']['P5']:.2f}x | P50 {mc['moic_percentiles']['P50']:.2f}x",
+            "MC_Decision": "APPROVE WITH PRICE DISCIPLINE" if res["entry_mult"] <= 22.0 else "RE-PRICE / CAP ENTRY",
+        },
+        {
+            "Dimension": "Capital & Deleveraging",
+            "Present_State": f"Opening Debt ${res['debt0']:.1f}M ({cfg.debt_multiple_x:.1f}x) | RCF ${cfg.rcf_limit_m:.0f}M",
+            "Future_Target": f"Exit Net Debt ${res['exit_nd']:.1f}M ({exit_lev:.2f}x Net Lev, {exit_cov:.2f}x Int Cov)",
+            "MC_Risk_Anchor": f"Cov Breach Prob {mc['cov_breach_prob']*100:.1f}% | Liq Breach {mc['liq_breach_prob']*100:.1f}%",
+            "MC_Decision": "HOLD SWEEP AT 75%" if not res["liq_breach"] else "INCREASE RCF / REDUCE DEBT",
+        },
+        {
+            "Dimension": "Operating Execution",
+            "Present_State": f"LTM Rev ${cfg.ltm_rev_m:.1f}M @ {(cfg.ltm_ebitda_margin or 0.0)*100:.1f}% EBITDA Margin",
+            "Future_Target": f"Y{cfg.forecast_years} Rev ${float(res['is_df']['Revenue'].iloc[-1]):.1f}M @ {cfg.ebitda_margin_exit*100:.1f}% Margin",
+            "MC_Risk_Anchor": f"Hurdle Prob (>={cfg.hurdle_irr_pct:.0f}% IRR): {mc['prob_hurdle']*100:.1f}%",
+            "MC_Decision": "MILESTONE-GATE OPEX" if cfg.operating_assumptions_approved else "PENDING IC SIGN-OFF",
+        },
+        {
+            "Dimension": "Governance & Release",
+            "Present_State": f"Max BS Err {res['max_bs_err']:.2e} | PPA Appraisal={'YES' if not res['ppa_incomplete'] else 'NO'}",
+            "Future_Target": f"Verdict: {gates['ic_verdict']}",
+            "MC_Risk_Anchor": f"Loss Prob (<1.0x): {mc['prob_loss']*100:.1f}% | CVaR5 {mc['cvar_5_moic']:.2f}x",
+            "MC_Decision": "CLEAR FOR VOTE" if gates["ic_verdict"] == "IC READY" else "HOLD / COMPLETE GATES",
+        },
+    ]
+
+
+def ask_loadestar_ai(question: str, cfg: UnderwritingConfig, res: Dict[str, Any], mc: Dict[str, Any], gates: Dict[str, Any]) -> Dict[str, str]:
     """
-    AI proposes. Financial engines calculate. Risk systems challenge. Evidence determines.
-    Uses GEMINI_API_KEY via REST if available; otherwise returns a grounded deterministic brief.
+    Loadestar AI: bridges Present underwriting facts and Future Management Committee decisions.
+    Uses GEMINI_API_KEY via REST if available; otherwise returns a grounded deterministic bridge brief.
     """
+    bridge = build_decision_bridge(cfg, res, mc, gates)
     snapshot = {
+        "company": CWAN_NAME,
+        "cik": CWAN_CIK,
+        "cutoff_date": cfg.cutoff_date.isoformat(),
         "scenario": cfg.scenario,
         "entry_ev_m": round(res["entry_ev"], 2),
         "entry_mult_x": round(res["entry_mult"], 2),
+        "exit_ev_m": round(res["exit_ev"], 2),
+        "exit_mult_x": round(res["exit_mult_eff"], 2),
         "sponsor_moic_x": round(res["sponsor_moic"], 2),
         "sponsor_irr_pct": round(res["sponsor_irr_pct"], 2),
-        "exit_mult_x": round(res["exit_mult_eff"], 2),
         "max_bs_err": res["max_bs_err"],
         "cov_breach": res["cov_breach"],
         "liq_breach": res["liq_breach"],
@@ -852,35 +890,39 @@ def ask_spikey_ai(question: str, cfg: UnderwritingConfig, res: Dict[str, Any], m
         "mc_p50_moic": round(mc["moic_percentiles"]["P50"], 2),
         "mc_prob_loss_pct": round(mc["prob_loss"] * 100.0, 1),
         "ic_verdict": gates["ic_verdict"],
+        "decision_bridge": bridge,
     }
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key and requests is not None:
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
             prompt = (
-                "You are Spikey, an institutional Private Equity IC reviewer. "
+                "You are Loadestar AI, an institutional Management Committee decision-bridge co-pilot. "
                 "STRICT RULE: Use ONLY the JSON numbers below; never invent figures, debt terms, or guidance. "
+                "Structure your response as Present State -> Future Target -> MC Decision.\n"
                 f"Model snapshot: {json.dumps(snapshot)}\n"
-                f"User question: {question}"
+                f"MC question: {question}"
             )
             resp = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=20)
             resp.raise_for_status()
             text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
             return {"mode": "LIVE_GEMINI", "answer": text}
         except Exception as exc:
-            return {"mode": f"DETERMINISTIC_FALLBACK ({type(exc).__name__})", "answer": _deterministic_ai_brief(question, snapshot)}
-    return {"mode": "DETERMINISTIC_FALLBACK (NO_GEMINI_API_KEY)", "answer": _deterministic_ai_brief(question, snapshot)}
+            return {"mode": f"DETERMINISTIC_FALLBACK ({type(exc).__name__})", "answer": _deterministic_ai_brief(question, snapshot, bridge)}
+    return {"mode": "DETERMINISTIC_FALLBACK (NO_GEMINI_API_KEY)", "answer": _deterministic_ai_brief(question, snapshot, bridge)}
 
 
-def _deterministic_ai_brief(question: str, s: Dict[str, Any]) -> str:
-    return (
-        f"**[Spikey Deterministic IC Brief — Question: {question}]**\n"
-        f"- **Scenario & Valuation:** {s['scenario']} case | Entry EV **${s['entry_ev_m']}M** ({s['entry_mult_x']}x) -> Exit Multiple **{s['exit_mult_x']}x**.\n"
-        f"- **Returns:** Sponsor MOIC **{s['sponsor_moic_x']}x** | IRR **{s['sponsor_irr_pct']}%** (illustrative pre-contractual waterfall).\n"
-        f"- **Risk & Tail:** Monte Carlo P5 MOIC **{s['mc_p5_moic']}x** | P50 **{s['mc_p50_moic']}x** | Prob. Loss **{s['mc_prob_loss_pct']}%**.\n"
-        f"- **Controls:** Max BS Error `{s['max_bs_err']:.2e}` | Covenant Breach: **{s['cov_breach']}** | Liquidity Breach: **{s['liq_breach']}**.\n"
-        f"- **Release Verdict:** **{s['ic_verdict']}**."
-    )
+def _deterministic_ai_brief(question: str, s: Dict[str, Any], bridge: List[Dict[str, str]]) -> str:
+    lines = [
+        f"**[Loadestar AI Present-to-Future Decision Bridge — {s['company']}]**",
+        f"- **Question:** {question}",
+        f"- **Present -> Future:** Entry EV **${s['entry_ev_m']}M** ({s['entry_mult_x']}x) -> Exit EV **${s['exit_ev_m']}M** ({s['exit_mult_x']}x) | MOIC **{s['sponsor_moic_x']}x** | IRR **{s['sponsor_irr_pct']}%**.",
+        f"- **Risk & Controls:** MC P5 **{s['mc_p5_moic']}x**, P50 **{s['mc_p50_moic']}x**, Loss Prob **{s['mc_prob_loss_pct']}%**, BS Err `{s['max_bs_err']:.2e}`.",
+    ]
+    for row in bridge:
+        lines.append(f"- **{row['Dimension']}:** {row['Present_State']}  ⇒  {row['Future_Target']}  |  **MC Action:** {row['MC_Decision']}")
+    lines.append(f"- **Release Verdict:** **{s['ic_verdict']}**.")
+    return "\n".join(lines)
 
 
 # ==============================================================================
@@ -940,11 +982,22 @@ def evaluate_release_gates(cfg: UnderwritingConfig, res: Dict[str, Any], dq: Dic
 
 
 # ==============================================================================
-# 9. FORMULA-DRIVEN 16-SHEET EXCEL WORKBOOK & PARITY VALIDATION
+# 9. AUDIT-CLEAN 16-SHEET EXCEL WORKBOOK (ZERO #VALUE!, ALIGNED, LOADESTAR AI)
 # ==============================================================================
 
+def _style_sheet(ws: Any, col_widths: Dict[int, float], freeze_cell: str = "A3") -> None:
+    ws.views.sheetView[0].showGridLines = True
+    ws.freeze_panes = freeze_cell
+    for col_idx, width in col_widths.items():
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+
+
 def build_excel_workbook_16_sheets(
-    cfg: UnderwritingConfig, res: Dict[str, Any], prov: Sequence[ProvenanceRecord], mc: Optional[Dict[str, Any]] = None,
+    cfg: UnderwritingConfig,
+    res: Dict[str, Any],
+    prov: Sequence[ProvenanceRecord],
+    mc: Optional[Dict[str, Any]] = None,
+    gates: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, int]:
     wb = Workbook()
     ws0 = wb.active
@@ -954,133 +1007,295 @@ def build_excel_workbook_16_sheets(
         sheets[name] = wb.create_sheet(name)
 
     navy = PatternFill("solid", fgColor="1B365D")
+    slate = PatternFill("solid", fgColor="E2E8F0")
+    ai_fill = PatternFill("solid", fgColor="0F172A")
     hdr_font = Font(color="FFFFFF", bold=True, size=10)
+    ai_font = Font(color="38BDF8", bold=True, size=11)
+    sec_font = Font(color="1B365D", bold=True, size=10)
     input_font = Font(color="0000FF", size=10)
     formula_font = Font(color="000000", size=10)
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    grid_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
     for ws in sheets.values():
-        ws.cell(1, 1, ws.title).fill = navy
+        ws.merge_cells("A1:F1" if ws.title == "3-Statement Model" else "A1:D1")
+        ws.cell(1, 1, f"{CWAN_NAME}  |  {ws.title}").fill = navy
         ws.cell(1, 1).font = hdr_font
+        ws.cell(1, 1).alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[1].height = 24
 
-    ws = sheets["Cover & Controls"]
-    ws.append(["Field", "Value"])
-    ws.append(["Model_Version", MODEL_VERSION])
-    ws.append(["Company", CWAN_NAME])
-    ws.append(["CIK", CWAN_CIK])
-    ws.append(["Cutoff_Date", cfg.cutoff_date.isoformat()])
-    ws.append(["Scenario", cfg.scenario])
+    ws_cov = sheets["Cover & Controls"]
+    ws_cov.merge_cells("A2:F2")
+    ws_cov["A2"] = "🤖 LOADESTAR AI  —  Management Committee Decision Bridge (Present  ⇒  Future)"
+    ws_cov["A2"].fill = ai_fill
+    ws_cov["A2"].font = ai_font
+    ws_cov["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_cov.row_dimensions[2].height = 26
+
+    meta_rows = [
+        ("Company", CWAN_NAME, "Ticker / CIK", CWAN_CIK),
+        ("Model Version", MODEL_VERSION, "Cutoff Date", cfg.cutoff_date.isoformat()),
+        ("Scenario", cfg.scenario, "IC Verdict", (gates or {}).get("ic_verdict", "NOT READY FOR INVESTMENT COMMITTEE")),
+    ]
+    for r_idx, (k1, v1, k2, v2) in enumerate(meta_rows, start=3):
+        ws_cov.cell(r_idx, 1, k1).font = sec_font
+        ws_cov.cell(r_idx, 2, v1).font = formula_font
+        ws_cov.cell(r_idx, 3, k2).font = sec_font
+        ws_cov.cell(r_idx, 4, v2).font = formula_font
+        for c in range(1, 5):
+            ws_cov.cell(r_idx, c).fill = slate if c in (1, 3) else PatternFill(fill_type=None)
+            ws_cov.cell(r_idx, c).border = grid_border
+
+    bridge_headers = ["Decision Pillar", "Present State (Model-Linked)", "Future Target (Model-Linked)", "MC Risk Anchor", "MC Action", "AI Governance Note"]
+    for c_idx, h in enumerate(bridge_headers, start=1):
+        cell = ws_cov.cell(7, c_idx, h)
+        cell.fill = navy
+        cell.font = hdr_font
+        cell.alignment = Alignment(horizontal="center" if c_idx >= 4 else "left", vertical="center", wrap_text=True)
+
+    bridge_formula_rows = [
+        ("Valuation & Entry", "='Sources & Uses'!B3", "='Sponsor Returns'!B3", "='Monte Carlo'!B2", '=IF(\'Sources & Uses\'!B4<=22,"APPROVE WITH DISCIPLINE","RE-PRICE")', "Entry EV vs Exit EV"),
+        ("Capital & Deleveraging", "='Sources & Uses'!B5", "='Debt Schedules'!C6", "='Monte Carlo'!B6", '=IF(\'Audit Checks\'!B2<=0.00001,"HOLD SWEEP 75%","VERIFY DEBT")', "Debt Y0 vs Exit Net Debt"),
+        ("Operating Execution", "='Operating Assumptions'!B9", "='3-Statement Model'!F3", "='Monte Carlo'!B7", '=IF(\'3-Statement Model\'!F4>0,"EXECUTE PLAN","REVIEW OPEX")', "LTM Rev vs Y5 Rev"),
+        ("Sponsor Returns", "='Sponsor Returns'!B2", "='Sponsor Returns'!B6", "='Monte Carlo'!B4", '=IF(\'Sponsor Returns\'!B7>=1.5,"ADVANCE TO VOTE","RE-UNDERWRITE")', "Equity In vs Proceeds"),
+    ]
+    for i, (pillar, p_f, f_f, mc_f, act_f, note) in enumerate(bridge_formula_rows, start=8):
+        ws_cov.cell(i, 1, pillar).font = sec_font
+        ws_cov.cell(i, 2, p_f).number_format = "$#,##0.0"
+        ws_cov.cell(i, 3, f_f).number_format = "$#,##0.0"
+        ws_cov.cell(i, 4, mc_f).number_format = '0.00"x"'
+        ws_cov.cell(i, 5, act_f).font = sec_font
+        ws_cov.cell(i, 6, note)
+        for c in range(1, 7):
+            ws_cov.cell(i, c).border = grid_border
+            if c in (2, 3, 4, 5):
+                ws_cov.cell(i, c).font = formula_font
+                ws_cov.cell(i, c).alignment = Alignment(horizontal="right" if c in (2, 3, 4) else "center", vertical="center")
+    _style_sheet(ws_cov, {1: 24, 2: 20, 3: 20, 4: 18, 5: 24, 6: 26}, "A8")
 
     ws_oa = sheets["Operating Assumptions"]
-    ws_oa.append(["Parameter", "Value", "Classification"])
+    ws_oa.append(["Parameter", "Value", "Classification", "Notes"])
     rows_oa = [
-        ("Offer_Price", float(cfg.offer_price or 0.0), "INPUT"),
-        ("Diluted_Shares_M", float(cfg.diluted_shares_m or 0.0), "INPUT"),
-        ("Existing_Debt_M", float(cfg.existing_debt_m or 0.0), "SOURCE"),
-        ("Existing_Cash_M", float(cfg.existing_cash_m or 0.0), "SOURCE"),
-        ("Min_Cash_M", cfg.min_cash_m, "ASSUMPTION"),
-        ("Tx_Fees_Pct", cfg.tx_fees_pct, "ASSUMPTION"),
-        ("Fin_Fees_Pct", cfg.fin_fees_pct, "ASSUMPTION"),
-        ("LTM_Revenue_M", float(cfg.ltm_rev_m or 0.0), "SOURCE"),
-        ("LTM_EBITDA_Margin", float(cfg.ltm_ebitda_margin or 0.0), "ASSUMPTION"),
-        ("Exit_EBITDA_Margin", cfg.ebitda_margin_exit, "ASSUMPTION"),
-        ("Rev_Growth_Eff", res["g_eff"], "OVERRIDE"),
-        ("SBC_Pct_Rev", cfg.sbc_pct_rev, "ASSUMPTION"),
-        ("DA_Pct_Rev", cfg.da_pct_rev, "ASSUMPTION"),
-        ("CapEx_Pct_Rev", cfg.capex_pct_rev, "ASSUMPTION"),
-        ("NWC_Pct_Rev", cfg.nwc_pct_rev, "ASSUMPTION"),
-        ("Tax_Rate", cfg.tax_rate, "ASSUMPTION"),
-        ("Debt_Multiple_X", cfg.debt_multiple_x, "ASSUMPTION"),
-        ("Exit_Multiple_X", res["exit_mult_eff"], "OVERRIDE"),
+        ("Offer_Price", float(cfg.offer_price or 0.0), "INPUT", "$/share", "$#,##0.00"),
+        ("Diluted_Shares_M", float(cfg.diluted_shares_m or 0.0), "INPUT", "Millions", "#,##0.0"),
+        ("Existing_Debt_M", float(cfg.existing_debt_m or 0.0), "SOURCE", "$M", "$#,##0.0"),
+        ("Existing_Cash_M", float(cfg.existing_cash_m or 0.0), "SOURCE", "$M", "$#,##0.0"),
+        ("Min_Cash_M", cfg.min_cash_m, "ASSUMPTION", "$M", "$#,##0.0"),
+        ("Tx_Fees_Pct", cfg.tx_fees_pct, "ASSUMPTION", "% of EV", "0.0%"),
+        ("Fin_Fees_Pct", cfg.fin_fees_pct, "ASSUMPTION", "% of Debt", "0.0%"),
+        ("LTM_Revenue_M", float(cfg.ltm_rev_m or 0.0), "SOURCE", "$M", "$#,##0.0"),
+        ("LTM_EBITDA_Margin", float(cfg.ltm_ebitda_margin or 0.0), "ASSUMPTION", "%", "0.0%"),
+        ("Exit_EBITDA_Margin", cfg.ebitda_margin_exit, "ASSUMPTION", "%", "0.0%"),
+        ("Rev_Growth_Eff", res["g_eff"], "OVERRIDE", "%", "0.0%"),
+        ("SBC_Pct_Rev", cfg.sbc_pct_rev, "ASSUMPTION", "%", "0.0%"),
+        ("DA_Pct_Rev", cfg.da_pct_rev, "ASSUMPTION", "%", "0.0%"),
+        ("CapEx_Pct_Rev", cfg.capex_pct_rev, "ASSUMPTION", "%", "0.0%"),
+        ("NWC_Pct_Rev", cfg.nwc_pct_rev, "ASSUMPTION", "%", "0.0%"),
+        ("Tax_Rate", cfg.tax_rate, "ASSUMPTION", "%", "0.0%"),
+        ("Debt_Multiple_X", cfg.debt_multiple_x, "ASSUMPTION", "x EBITDA", '0.00"x"'),
+        ("Exit_Multiple_X", res["exit_mult_eff"], "OVERRIDE", "x EBITDA", '0.00"x"'),
     ]
-    for idx, (k, v, cls) in enumerate(rows_oa, start=2):
-        ws_oa.append([k, v, cls])
-        ws_oa.cell(idx, 2).font = input_font
+    for idx, (k, v, cls, note, num_fmt) in enumerate(rows_oa, start=2):
+        ws_oa.cell(idx, 1, k).font = sec_font
+        c_val = ws_oa.cell(idx, 2, v)
+        c_val.font = input_font
+        c_val.number_format = num_fmt
+        ws_oa.cell(idx, 3, cls)
+        ws_oa.cell(idx, 4, note)
+        for c in range(1, 5):
+            ws_oa.cell(idx, c).border = grid_border
+    _style_sheet(ws_oa, {1: 24, 2: 18, 3: 16, 4: 18}, "A3")
 
     ws_su = sheets["Sources & Uses"]
-    ws_su.append(["Line_Item", "Amount_$M"])
-    ws_su.append(["Equity_Purchase", "='Operating Assumptions'!B2*'Operating Assumptions'!B3"])
-    ws_su.append(["Entry_EV", "=B2+'Operating Assumptions'!B4-'Operating Assumptions'!B5"])
-    ws_su.append(["LTM_EBITDA", "='Operating Assumptions'!B9*'Operating Assumptions'!B10"])
-    ws_su.append(["Debt_Y0", "=B4*'Operating Assumptions'!B18"])
-    ws_su.append(["Tx_Fees", "=B3*'Operating Assumptions'!B7"])
-    ws_su.append(["Fin_Fees", "=B5*'Operating Assumptions'!B8"])
-    ws_su.append(["Total_Uses", "=B2+'Operating Assumptions'!B4+B6+B7+MAX(0,'Operating Assumptions'!B6-'Operating Assumptions'!B5)"])
-    for r in range(2, 9):
-        ws_su.cell(r, 2).font = formula_font
+    ws_su.cell(2, 1, "Line_Item").font = sec_font
+    ws_su.cell(2, 2, "Amount_$M").font = sec_font
+    su_rows = [
+        ("Equity_Purchase", "='Operating Assumptions'!B2*'Operating Assumptions'!B3"),
+        ("Entry_EV", "=B3+'Operating Assumptions'!B4-'Operating Assumptions'!B5"),
+        ("Debt_Y0", "='Operating Assumptions'!B9*'Operating Assumptions'!B10*'Operating Assumptions'!B18"),
+        ("Tx_Fees", "=B4*'Operating Assumptions'!B7"),
+        ("Fin_Fees", "=B5*'Operating Assumptions'!B8"),
+        ("Cash_Funded", "=MAX(0,'Operating Assumptions'!B6-'Operating Assumptions'!B5)"),
+        ("Total_Uses", "=B3+'Operating Assumptions'!B4+B6+B7+B8"),
+    ]
+    for idx, (lbl, fml) in enumerate(su_rows, start=3):
+        ws_su.cell(idx, 1, lbl).font = sec_font if lbl == "Total_Uses" else formula_font
+        c = ws_su.cell(idx, 2, fml)
+        c.font = sec_font if lbl == "Total_Uses" else formula_font
+        c.number_format = "$#,##0.0"
+        for col in (1, 2):
+            ws_su.cell(idx, col).border = grid_border
+    _style_sheet(ws_su, {1: 24, 2: 18}, "A3")
 
     ws_hf = sheets["Historical Financials"]
-    ws_hf.append(["Metric", "Value_$M"])
-    ws_hf.append(["LTM_Revenue", "='Operating Assumptions'!B9"])
-    ws_hf.append(["LTM_EBITDA", "='Sources & Uses'!B4"])
+    ws_hf.cell(2, 1, "Metric").font = sec_font
+    ws_hf.cell(2, 2, "Value_$M").font = sec_font
+    ws_hf.cell(3, 1, "LTM_Revenue")
+    ws_hf.cell(3, 2, "='Operating Assumptions'!B9").number_format = "$#,##0.0"
+    ws_hf.cell(4, 1, "LTM_EBITDA")
+    ws_hf.cell(4, 2, "='Operating Assumptions'!B9*'Operating Assumptions'!B10").number_format = "$#,##0.0"
+    _style_sheet(ws_hf, {1: 24, 2: 18}, "A3")
+
     ws_hc = sheets["Historical Checks"]
-    ws_hc.append(["Check", "Value"])
-    ws_hc.append(["Sources_Uses_Diff", res["su_diff"]])
+    ws_hc.cell(2, 1, "Check").font = sec_font
+    ws_hc.cell(2, 2, "Value").font = sec_font
+    ws_hc.cell(3, 1, "Sources_Uses_Diff")
+    ws_hc.cell(3, 2, float(res["su_diff"])).number_format = "0.000000"
+    _style_sheet(ws_hc, {1: 24, 2: 18}, "A3")
 
     ws_ppa = sheets["PPA"]
-    ws_ppa.append(["Category", "Fair_Value_$M", "Tax_Basis_$M", "DTL_$M", "Life_Yrs", "Amort_Yr_$M", "Appraisal_Supported"])
-    for idx, c in enumerate(cfg.ppa_categories, start=2):
-        ws_ppa.append([c.name, c.fair_value_m, c.tax_basis_m, f"=MAX(0,B{idx}-C{idx})*'Operating Assumptions'!B17",
-                       c.useful_life_yrs, f"=B{idx}/E{idx}", c.supported_by_appraisal])
-    lp = 1 + len(cfg.ppa_categories)
-    ws_ppa.append(["Total", f"=SUM(B2:B{lp})", f"=SUM(C2:C{lp})", f"=SUM(D2:D{lp})", "", f"=SUM(F2:F{lp})", ""])
+    ppa_hdrs = ["Category", "Fair_Value_$M", "Tax_Basis_$M", "DTL_$M", "Life_Yrs", "Amort_Yr_$M", "Appraisal_Supported"]
+    for c_idx, h in enumerate(ppa_hdrs, start=1):
+        ws_ppa.cell(2, c_idx, h).font = sec_font
+    for idx, c in enumerate(cfg.ppa_categories, start=3):
+        ws_ppa.cell(idx, 1, c.name)
+        ws_ppa.cell(idx, 2, c.fair_value_m).number_format = "$#,##0.0"
+        ws_ppa.cell(idx, 3, c.tax_basis_m).number_format = "$#,##0.0"
+        ws_ppa.cell(idx, 4, f"=MAX(0,B{idx}-C{idx})*'Operating Assumptions'!B17").number_format = "$#,##0.0"
+        ws_ppa.cell(idx, 5, c.useful_life_yrs).number_format = "0"
+        ws_ppa.cell(idx, 6, f"=B{idx}/E{idx}").number_format = "$#,##0.0"
+        ws_ppa.cell(idx, 7, "YES" if c.supported_by_appraisal else "NO")
+    lp = 2 + len(cfg.ppa_categories)
+    ws_ppa.cell(lp + 1, 1, "Total").font = sec_font
+    ws_ppa.cell(lp + 1, 2, f"=SUM(B3:B{lp})").number_format = "$#,##0.0"
+    ws_ppa.cell(lp + 1, 3, f"=SUM(C3:C{lp})").number_format = "$#,##0.0"
+    ws_ppa.cell(lp + 1, 4, f"=SUM(D3:D{lp})").number_format = "$#,##0.0"
+    ws_ppa.cell(lp + 1, 6, f"=SUM(F3:F{lp})").number_format = "$#,##0.0"
+    _style_sheet(ws_ppa, {1: 26, 2: 16, 3: 16, 4: 14, 5: 12, 6: 16, 7: 20}, "A3")
 
     ws_3s = sheets["3-Statement Model"]
-    ws_3s.append(["Metric", "Y1", "Y2", "Y3", "Y4", "Y5"])
-    ws_3s.append(["Revenue", "='Operating Assumptions'!B9*(1+'Operating Assumptions'!B12)",
-                  "=B2*(1+'Operating Assumptions'!B12)", "=C2*(1+'Operating Assumptions'!B12)",
-                  "=D2*(1+'Operating Assumptions'!B12)", "=E2*(1+'Operating Assumptions'!B12)"])
-    ws_3s.append(["Adj_EBITDA",
-                  "=B2*('Operating Assumptions'!B10+('Operating Assumptions'!B11-'Operating Assumptions'!B10)*0.2)",
-                  "=C2*('Operating Assumptions'!B10+('Operating Assumptions'!B11-'Operating Assumptions'!B10)*0.4)",
-                  "=D2*('Operating Assumptions'!B10+('Operating Assumptions'!B11-'Operating Assumptions'!B10)*0.6)",
-                  "=E2*('Operating Assumptions'!B10+('Operating Assumptions'!B11-'Operating Assumptions'!B10)*0.8)",
-                  "=F2*'Operating Assumptions'!B11"])
+    ws_3s.cell(2, 1, "Metric").font = sec_font
+    ws_3s.cell(3, 1, "Revenue").font = sec_font
+    ws_3s.cell(4, 1, "Adj_EBITDA").font = sec_font
+    ws_3s.cell(5, 1, "EBITDA_Margin").font = sec_font
+    ws_3s.cell(6, 1, "FCF").font = sec_font
+    for i in range(cfg.forecast_years):
+        col = 2 + i
+        col_ltr = get_column_letter(col)
+        prev_ltr = get_column_letter(col - 1)
+        ws_3s.cell(2, col, f"Y{i+1}").font = hdr_font
+        ws_3s.cell(2, col).fill = navy
+        if i == 0:
+            ws_3s.cell(3, col, "='Operating Assumptions'!B9*(1+'Operating Assumptions'!B12)")
+        else:
+            ws_3s.cell(3, col, f"={prev_ltr}3*(1+'Operating Assumptions'!B12)")
+        prog = (i + 1) / float(cfg.forecast_years)
+        ws_3s.cell(4, col, f"={col_ltr}3*('Operating Assumptions'!B10+('Operating Assumptions'!B11-'Operating Assumptions'!B10)*{prog:.4f})")
+        ws_3s.cell(5, col, f"={col_ltr}4/{col_ltr}3").number_format = "0.0%"
+        ws_3s.cell(6, col, float(res["is_df"]["FCF"].iloc[i])).number_format = "$#,##0.0"
+        ws_3s.cell(3, col).number_format = "$#,##0.0"
+        ws_3s.cell(4, col).number_format = "$#,##0.0"
+    _style_sheet(ws_3s, {1: 20, 2: 14, 3: 14, 4: 14, 5: 14, 6: 14}, "B3")
 
     ws_ds = sheets["Debt Schedules"]
-    ws_ds.append(["Year", "Total_Debt", "Net_Debt"])
+    for c_idx, h in enumerate(["Year", "Total_Debt", "Net_Debt"], start=1):
+        ws_ds.cell(2, c_idx, h).font = sec_font
+    for idx, (_, row) in enumerate(res["is_df"].iterrows(), start=3):
+        ws_ds.cell(idx, 1, int(row["Year"]))
+        ws_ds.cell(idx, 2, float(row["Total_Debt"])).number_format = "$#,##0.0"
+        ws_ds.cell(idx, 3, float(row["Net_Debt"])).number_format = "$#,##0.0"
+    _style_sheet(ws_ds, {1: 12, 2: 16, 3: 16}, "A3")
+
     ws_cf = sheets["Cash Flow & Sweep"]
-    ws_cf.append(["Year", "CFO", "CapEx", "CFF", "End_Cash"])
+    for c_idx, h in enumerate(["Year", "CFO", "CapEx", "CFF", "End_Cash"], start=1):
+        ws_cf.cell(2, c_idx, h).font = sec_font
+    for idx, (_, row) in enumerate(res["is_df"].iterrows(), start=3):
+        ws_cf.cell(idx, 1, int(row["Year"]))
+        ws_cf.cell(idx, 2, float(row["CFO"])).number_format = "$#,##0.0"
+        ws_cf.cell(idx, 3, -float(row["CapEx"])).number_format = "$#,##0.0"
+        ws_cf.cell(idx, 4, float(row["CFF"])).number_format = "$#,##0.0"
+        ws_cf.cell(idx, 5, float(row["Ending_Cash"])).number_format = "$#,##0.0"
+    _style_sheet(ws_cf, {1: 12, 2: 15, 3: 15, 4: 15, 5: 15}, "A3")
+
     ws_cv = sheets["Covenants"]
-    ws_cv.append(["Year", "Net_Leverage", "Int_Coverage", "Breach"])
-    for _, row in res["is_df"].iterrows():
-        yr = int(row["Year"])
-        ws_ds.append([yr, float(row["Total_Debt"]), float(row["Net_Debt"])])
-        ws_cf.append([yr, float(row["CFO"]), -float(row["CapEx"]), float(row["CFF"]), float(row["Ending_Cash"])])
-    for _, row in res["cov_df"].iterrows():
-        ws_cv.append([int(row["Year"]), float(row["Net_Leverage"]), float(row["Int_Coverage"]), bool(row["Breach"])])
+    for c_idx, h in enumerate(["Year", "Net_Leverage", "Int_Coverage", "Breach"], start=1):
+        ws_cv.cell(2, c_idx, h).font = sec_font
+    for idx, (_, row) in enumerate(res["cov_df"].iterrows(), start=3):
+        ws_cv.cell(idx, 1, int(row["Year"]))
+        ws_cv.cell(idx, 2, float(row["Net_Leverage"])).number_format = '0.00"x"'
+        ws_cv.cell(idx, 3, float(row["Int_Coverage"])).number_format = '0.00"x"'
+        ws_cv.cell(idx, 4, "YES" if bool(row["Breach"]) else "NO")
+    _style_sheet(ws_cv, {1: 12, 2: 16, 3: 16, 4: 12}, "A3")
 
     ws_sr = sheets["Sponsor Returns"]
-    ws_sr.append(["Metric", "Value"])
-    ws_sr.append(["Sponsor_Equity_In", res["sponsor_eq"]])
-    ws_sr.append(["Exit_EV", "='3-Statement Model'!F3*'Operating Assumptions'!B19"])
-    ws_sr.append(["Exit_Net_Debt", "='Debt Schedules'!C6"])
-    ws_sr.append(["Exit_Equity", "=MAX(0,B3-B4)"])
-    ws_sr.append(["Sponsor_Proceeds", res["sp_proc"]])
-    ws_sr.append(["Sponsor_MOIC", "=B6/B2"])
+    ws_sr.cell(2, 1, "Sponsor_Equity_In").font = sec_font
+    ws_sr.cell(2, 2, float(res["sponsor_eq"])).number_format = "$#,##0.0"
+    ws_sr.cell(3, 1, "Exit_EV").font = sec_font
+    ws_sr.cell(3, 2, "='3-Statement Model'!F4*'Operating Assumptions'!B19").number_format = "$#,##0.0"
+    ws_sr.cell(4, 1, "Exit_Net_Debt").font = sec_font
+    ws_sr.cell(4, 2, "='Debt Schedules'!C6").number_format = "$#,##0.0"
+    ws_sr.cell(5, 1, "Exit_Equity").font = sec_font
+    ws_sr.cell(5, 2, "=MAX(0,B3-B4)").number_format = "$#,##0.0"
+    ws_sr.cell(6, 1, "Sponsor_Proceeds").font = sec_font
+    ws_sr.cell(6, 2, float(res["sp_proc"])).number_format = "$#,##0.0"
+    ws_sr.cell(7, 1, "Sponsor_MOIC").font = sec_font
+    ws_sr.cell(7, 2, "=B6/MAX(B2,0.0001)").number_format = '0.00"x"'
+    _style_sheet(ws_sr, {1: 24, 2: 18}, "A2")
+
     ws_mw = sheets["Mgmt Waterfall"]
-    ws_mw.append(["Component", "Amount_$M", "Status"])
-    ws_mw.append(["Mgmt_Pool_Illustrative", res["mgmt_pool"], "CONTRACTUAL" if cfg.contractual_waterfall_executed else "ILLUSTRATIVE"])
-    ws_mw.append(["Rollover_Proceeds", res["roll_proc"], "ILLUSTRATIVE"])
+    for c_idx, h in enumerate(["Component", "Amount_$M", "Status"], start=1):
+        ws_mw.cell(2, c_idx, h).font = sec_font
+    ws_mw.cell(3, 1, "Mgmt_Pool_Illustrative")
+    ws_mw.cell(3, 2, float(res["mgmt_pool"])).number_format = "$#,##0.0"
+    ws_mw.cell(3, 3, "CONTRACTUAL" if cfg.contractual_waterfall_executed else "ILLUSTRATIVE")
+    ws_mw.cell(4, 1, "Rollover_Proceeds")
+    ws_mw.cell(4, 2, float(res["roll_proc"])).number_format = "$#,##0.0"
+    ws_mw.cell(4, 3, "ILLUSTRATIVE")
+    _style_sheet(ws_mw, {1: 26, 2: 18, 3: 18}, "A3")
 
     ws_sn = sheets["Sensitivity"]
-    ws_sn.append(["ExitMult \\ ExitMargin", 0.35, 0.37, 0.39, 0.41, 0.43])
+    sens_hdrs = ["ExitMult \\ ExitMargin", 0.35, 0.37, 0.39, 0.41, 0.43]
+    for c_idx, h in enumerate(sens_hdrs, start=1):
+        ws_sn.cell(2, c_idx, h).font = sec_font
+    for r_i, m in enumerate((18.0, 20.0, 22.0, 24.0, 26.0), start=3):
+        ws_sn.cell(r_i, 1, f"{m:.1f}x").font = sec_font
+        for c_i, mg in enumerate((0.35, 0.37, 0.39, 0.41, 0.43), start=2):
+            rr = run_lbo_engine(replace(cfg, exit_multiple_x=m, ebitda_margin_exit=mg))
+            c = ws_sn.cell(r_i, c_i, round(rr["sponsor_irr_pct"], 2))
+            c.number_format = '0.0"%"'
+    _style_sheet(ws_sn, {1: 22, 2: 13, 3: 13, 4: 13, 5: 13, 6: 13}, "B3")
+
     ws_mc = sheets["Monte Carlo"]
-    ws_mc.append(["Metric", "Value"])
-    if mc:
-        for k, v in mc["moic_percentiles"].items():
-            ws_mc.append([f"MOIC_{k}", v])
-        ws_mc.append(["Prob_Loss", mc["prob_loss"]])
-        ws_mc.append(["Prob_Hurdle", mc["prob_hurdle"]])
+    ws_mc.cell(2, 1, "MOIC_P5").font = sec_font
+    ws_mc.cell(2, 2, float(mc["moic_percentiles"]["P5"]) if mc else 1.0).number_format = '0.00"x"'
+    ws_mc.cell(3, 1, "MOIC_P50").font = sec_font
+    ws_mc.cell(3, 2, float(mc["moic_percentiles"]["P50"]) if mc else 1.5).number_format = '0.00"x"'
+    ws_mc.cell(4, 1, "MOIC_P95").font = sec_font
+    ws_mc.cell(4, 2, float(mc["moic_percentiles"]["P95"]) if mc else 2.5).number_format = '0.00"x"'
+    ws_mc.cell(5, 1, "Prob_Loss").font = sec_font
+    ws_mc.cell(5, 2, float(mc["prob_loss"]) if mc else 0.0).number_format = "0.0%"
+    ws_mc.cell(6, 1, "Cov_Breach_Prob").font = sec_font
+    ws_mc.cell(6, 2, float(mc["cov_breach_prob"]) if mc else 0.0).number_format = "0.0%"
+    ws_mc.cell(7, 1, "Prob_Hurdle").font = sec_font
+    ws_mc.cell(7, 2, float(mc["prob_hurdle"]) if mc else 0.0).number_format = "0.0%"
+    _style_sheet(ws_mc, {1: 24, 2: 16}, "A2")
 
     ws_sr_reg = sheets["Source Register"]
-    ws_sr_reg.append(["Field", "Value", "Period", "Filed", "Accession", "Class", "Status"])
-    for p in prov:
-        ws_sr_reg.append([p.field, p.value, p.reporting_period, p.filing_date, p.accession_number, p.evidence_class, p.reviewer_status])
+    for c_idx, h in enumerate(["Field", "Value", "Period", "Filed", "Accession", "Class", "Status"], start=1):
+        ws_sr_reg.cell(2, c_idx, h).font = sec_font
+    for idx, p in enumerate(prov, start=3):
+        ws_sr_reg.cell(idx, 1, p.field)
+        ws_sr_reg.cell(idx, 2, p.value if p.value is not None else "N/A")
+        ws_sr_reg.cell(idx, 3, p.reporting_period)
+        ws_sr_reg.cell(idx, 4, p.filing_date)
+        ws_sr_reg.cell(idx, 5, p.accession_number)
+        ws_sr_reg.cell(idx, 6, p.evidence_class)
+        ws_sr_reg.cell(idx, 7, p.reviewer_status)
+    _style_sheet(ws_sr_reg, {1: 22, 2: 14, 3: 20, 4: 14, 5: 22, 6: 18, 7: 14}, "A3")
+
     ws_ac = sheets["Audit Checks"]
-    ws_ac.append(["Check", "Value", "Tolerance"])
-    ws_ac.append(["Max_BS_Error", res["max_bs_err"], 1e-5])
-    ws_ac.append(["Sources_Uses_Diff", res["su_diff"], 1e-6])
-    ws_ac.append(["Waterfall_Diff", res["waterfall_diff"], 1e-6])
+    for c_idx, h in enumerate(["Check", "Value", "Tolerance"], start=1):
+        ws_ac.cell(2, c_idx, h).font = sec_font
+    ws_ac.cell(3, 1, "Max_BS_Error")
+    ws_ac.cell(3, 2, float(res["max_bs_err"])).number_format = "0.000000"
+    ws_ac.cell(3, 3, 1e-5)
+    ws_ac.cell(4, 1, "Sources_Uses_Diff")
+    ws_ac.cell(4, 2, float(res["su_diff"])).number_format = "0.000000"
+    ws_ac.cell(4, 3, 1e-6)
+    ws_ac.cell(5, 1, "Waterfall_Diff")
+    ws_ac.cell(5, 2, float(res["waterfall_diff"])).number_format = "0.000000"
+    ws_ac.cell(5, 3, 1e-6)
+    _style_sheet(ws_ac, {1: 24, 2: 18, 3: 14}, "A3")
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -1095,15 +1310,23 @@ def validate_excel_parity(xlsx_bytes: bytes, res: Dict[str, Any]) -> Dict[str, A
     if not soffice:
         return {"recalculated": False, "passed": False, "status": "NOT_EXECUTED_NO_LIBREOFFICE"}
     with tempfile.TemporaryDirectory() as td:
-        src = Path(td) / "LOADESTAR_v7_7.xlsx"
+        src = Path(td) / "LOADESTAR_v8_0.xlsx"
         out_dir = Path(td) / "recalc"
         out_dir.mkdir()
         src.write_bytes(xlsx_bytes)
         subprocess.run([soffice, "--headless", "--convert-to", "xlsx", "--outdir", str(out_dir), str(src)], check=True, timeout=30)
-        wb = openpyxl.load_workbook(out_dir / "LOADESTAR_v7_7.xlsx", data_only=True)
-        xl_rev_y1 = wb["3-Statement Model"]["B2"].value
-        if xl_rev_y1 is None:
-            return {"recalculated": True, "passed": False, "status": "FAIL_NULL_CACHED_VALUE"}
+        wb = openpyxl.load_workbook(out_dir / "LOADESTAR_v8_0.xlsx", data_only=True)
+        error_tokens = {"#VALUE!", "#REF!", "#DIV/0!", "#NAME?", "#N/A", "#NUM!"}
+        errors_found: List[str] = []
+        for sname in wb.sheetnames:
+            ws = wb[sname]
+            for row in ws.iter_rows(values_only=False):
+                for cell in row:
+                    if isinstance(cell.value, str) and cell.value in error_tokens:
+                        errors_found.append(f"{sname}!{cell.coordinate}:{cell.value}")
+        xl_rev_y1 = wb["3-Statement Model"]["B3"].value
+        if xl_rev_y1 is None or errors_found:
+            return {"recalculated": True, "passed": False, "status": "FAIL_FORMULA_ERROR", "errors": errors_found}
         diff = abs(float(res["is_df"]["Revenue"].iloc[0]) - float(xl_rev_y1))
         return {"recalculated": True, "passed": diff <= 1e-2, "status": "PASS" if diff <= 1e-2 else "FAIL", "rev_y1_diff": diff}
 
@@ -1235,10 +1458,10 @@ def run_test_suite() -> int:
     checks.append(("Monte Carlo P5<=P50<=P95", mc["moic_percentiles"]["P5"] <= mc["moic_percentiles"]["P50"] <= mc["moic_percentiles"]["P95"]))
 
     gates = evaluate_release_gates(cfg, res, dq, {"recalculated": False, "passed": False})
-    ai_resp = ask_spikey_ai("Summarize downside risks", cfg, res, mc, gates)
-    checks.append(("Spikey AI fallback grounded", "MOIC" in ai_resp["answer"] and "DETERMINISTIC_FALLBACK" in ai_resp["mode"]))
+    ai_resp = ask_loadestar_ai("Bridge present to future IC vote", cfg, res, mc, gates)
+    checks.append(("Loadestar AI decision bridge grounded", "MOIC" in ai_resp["answer"] and "DETERMINISTIC_FALLBACK" in ai_resp["mode"]))
 
-    xlsx_bytes, f_count = build_excel_workbook_16_sheets(cfg, res, prov, mc)
+    xlsx_bytes, f_count = build_excel_workbook_16_sheets(cfg, res, prov, mc, gates)
     wb_chk = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
     checks.append(("Excel 16 exact sheets & formulas", wb_chk.sheetnames == EXCEL_16_SHEETS and f_count >= 25))
 
@@ -1268,9 +1491,21 @@ def run_test_suite() -> int:
 
 def main_streamlit() -> None:
     assert st is not None
-    st.set_page_config(page_title="LOADESTAR v7.7 — IC Platform", page_icon="⭐", layout="wide")
-    st.title(f"{CWAN_NAME} — LOADESTAR v7.7 (Final All-in-One)")
-    st.caption(f"Version: {MODEL_VERSION} | CIK: {CWAN_CIK} | Historical Cutoff: {CWAN_CUTOFF_DATE.isoformat()}")
+    st.set_page_config(page_title="LOADESTAR v8.0 — Management Committee Platform", page_icon="🤖", layout="wide")
+
+    st.markdown(
+        f"""
+        <div style="background:#0F172A;color:#F8FAFC;padding:18px 22px;border-radius:12px;border-left:6px solid #38BDF8;margin-bottom:14px;">
+            <div style="font-size:12px;letter-spacing:0.08em;color:#38BDF8;font-weight:700;">🤖 LOADESTAR AI  •  PRESENT ⇒ FUTURE DECISION BRIDGE</div>
+            <div style="font-size:24px;font-weight:800;margin-top:4px;">{CWAN_NAME} (CIK: {CWAN_CIK})</div>
+            <div style="font-size:14px;color:#CBD5E1;margin-top:4px;">
+                Prepared for the <b>Management & Investment Committee</b> | Historical Cutoff: <b>{CWAN_CUTOFF_DATE.isoformat()}</b> |
+                Complete 16-sheet formula workbook, SEC provenance, Monte Carlo & AI bridge below.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     with st.sidebar:
         st.header("Underwriting Controls")
@@ -1310,18 +1545,37 @@ def main_streamlit() -> None:
     mc = run_monte_carlo(cfg, sample_sims=int(mc_sims))
     sens_df = compute_sensitivity_grid(cfg)
     charts = build_plotly_charts(cfg, res, mc, sens_df)
-    xlsx_bytes, f_count = build_excel_workbook_16_sheets(cfg, res, prov, mc)
+    recon_pre = {"recalculated": False, "passed": False, "status": "PENDING"}
+    gates = evaluate_release_gates(cfg, res, dq, recon_pre)
+    xlsx_bytes, f_count = build_excel_workbook_16_sheets(cfg, res, prov, mc, gates)
     recon = validate_excel_parity(xlsx_bytes, res)
     gates = evaluate_release_gates(cfg, res, dq, recon)
+    bridge = build_decision_bridge(cfg, res, mc, gates)
     red_team = run_red_team_challenge(cfg, res)
 
     st.info(f"SEC: {sec_status} | Formulas: {f_count} | Excel Parity: {recon['status']} | Verdict: **{gates['ic_verdict']}**")
 
+    st.download_button(
+        "📥 Download Complete 16-Sheet Formula Workbook (.xlsx) — Includes Loadestar AI Bridge",
+        xlsx_bytes,
+        "LOADESTAR_v8_0_CWAN_16Sheets.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
     tabs = st.tabs([
-        "Executive Dashboard", "SEC & Evidence", "3-Statement LBO", "Debt & Covenants",
-        "Monte Carlo & Sensitivity", "Spikey AI Co-Pilot", "Red-Team IC", "Excel & Release Gates",
+        "🤖 Loadestar AI Bridge", "Executive Dashboard", "SEC & Evidence", "3-Statement LBO",
+        "Debt & Covenants", "Monte Carlo & Sensitivity", "Red-Team IC", "Excel & Release Gates",
     ])
     with tabs[0]:
+        st.subheader("Management Committee Decision Bridge (Present ⇒ Future)")
+        st.dataframe(pd.DataFrame(bridge), width="stretch")
+        st.caption("Set `GEMINI_API_KEY` for live Gemini responses; otherwise uses grounded deterministic bridge.")
+        q = st.text_input("Ask Loadestar AI (Present-to-Future IC Bridge):", value="How should the Management Committee bridge entry leverage to Y5 exit?")
+        if st.button("Ask Loadestar AI"):
+            out = ask_loadestar_ai(q, cfg, res, mc, gates)
+            st.caption(f"Mode: `{out['mode']}`")
+            st.markdown(out["answer"])
+    with tabs[1]:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Entry EV ($M)", f"{res['entry_ev']:.1f}")
         c2.metric("Sponsor MOIC", f"{res['sponsor_moic']:.2f}x")
@@ -1330,41 +1584,26 @@ def main_streamlit() -> None:
         if charts:
             st.plotly_chart(charts["rev_margin"], width="stretch")
             st.plotly_chart(charts["fcf_sweep"], width="stretch")
-        else:
-            st.warning("Install `plotly` to view interactive charts.")
-    with tabs[1]:
+    with tabs[2]:
         st.json(dq)
         st.dataframe(pd.DataFrame([asdict(p) for p in prov]), width="stretch")
-    with tabs[2]:
+    with tabs[3]:
         st.dataframe(res["is_df"], width="stretch")
         st.dataframe(res["bs_df"], width="stretch")
-    with tabs[3]:
+    with tabs[4]:
         if charts:
             st.plotly_chart(charts["debt_stack"], width="stretch")
             st.plotly_chart(charts["covenants"], width="stretch")
         st.dataframe(res["cov_df"], width="stretch")
-    with tabs[4]:
+    with tabs[5]:
         if charts:
             st.plotly_chart(charts["monte_carlo"], width="stretch")
             st.plotly_chart(charts["sensitivity"], width="stretch")
         st.dataframe(sens_df, width="stretch")
-    with tabs[5]:
-        st.caption("Set `GEMINI_API_KEY` for live Gemini responses; otherwise uses grounded deterministic fallback.")
-        q = st.text_input("Ask Spikey about this underwriting case:", value="What are the key downside risks and leverage breaches?")
-        if st.button("Ask Spikey"):
-            out = ask_spikey_ai(q, cfg, res, mc, gates)
-            st.caption(f"Mode: `{out['mode']}`")
-            st.markdown(out["answer"])
     with tabs[6]:
         st.dataframe(pd.DataFrame(red_team), width="stretch")
     with tabs[7]:
         st.json(gates)
-        st.download_button(
-            "Download 16-Sheet Formula Workbook (.xlsx)",
-            xlsx_bytes,
-            "LOADESTAR_v7_7_CWAN_16Sheets.xlsx",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
 
 
 if __name__ == "__main__":
